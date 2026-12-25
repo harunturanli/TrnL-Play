@@ -113,6 +113,12 @@ jobs:
         run: iyi run dev/look_check.iyi
 
       # --- the exe ---
+      - name: Compile Windows resources
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat" >nul 2>&1 || call "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat" >nul 2>&1 || true
+          rc /nologo /fo assets\TrnLPlay.res assets\TrnLPlay.rc
+
       - name: Release build
         shell: pwsh
         run: iyi build --release trnl_play.iyi -o TrnLPlay.exe
