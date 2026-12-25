@@ -41,6 +41,12 @@ import trnl_play/shots::{shots, shots_library, shots_covers}
 # How long the engine gets to end when the window closes.
 ENGINE_END_MS = 2000
 
+# Embedded Comfortaa typeface (Regular & Bold, OFL 1.1) used across the UI.
+COMFORTAA = Kilim::Face::Face.new(
+  {{ read_file("#{__DIR__}/assets/fonts/Comfortaa-Regular.ttf") }},
+  bold: Kilim::Face::Face.new({{ read_file("#{__DIR__}/assets/fonts/Comfortaa-Bold.ttf") }})
+)
+
 def music_dir : String
   if d = Program.env("TRNL_PLAY_MUSIC")
     return d
@@ -81,6 +87,7 @@ def main : Int32
   covers = TrnlPlay::Covers::Covers.new(cover_asks)
   app.art = covers
   shots_covers(covers) if shots_dir
+  Kilim.face = COMFORTAA
   win = Kilim.window("TrnL Play", 1240, 780, app.root)
   {% if flag?(:darwin) %}
     TrnlPlay::Mac::App.open(win, library_path, -> { app.quit; nil }, ->(x : Float32, y : Float32, dx : Float32, notches : Bool) { app.swipe(x, y, dx, notches) })

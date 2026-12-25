@@ -6,6 +6,11 @@ kilim, the window and its widgets
   Copyright 2026 Tuntii
   Apache License 2.0; the text is the one in LICENSE
 
+Comfortaa, the app's UI font (assets/fonts)
+  https://fonts.google.com/specimen/Comfortaa
+  Copyright 2011 The Comfortaa Project Authors
+  SIL Open Font License 1.1; see assets/fonts/Comfortaa-OFL.txt
+
 Kilim Sans, the font, which comes with kilim; its Greek, Cyrillic and symbols
 are Noto Sans's
   https://github.com/Tuntii/kilim
