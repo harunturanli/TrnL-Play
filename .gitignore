@@ -1,5 +1,7 @@
 *.exe
 *.app/
+*.dmg
+*.dmg.sha256
 TrnLPlay-mac.zip*
 *.pdb
 *.bmp

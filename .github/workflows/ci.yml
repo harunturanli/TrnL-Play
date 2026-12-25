@@ -265,6 +265,7 @@ jobs:
           dev/mac_app.sh .
           ditto -c -k --keepParent "TrnL Play.app" TrnLPlay-mac.zip
           shasum -a 256 TrnLPlay-mac.zip | tee TrnLPlay-mac.zip.sha256
+          dev/mac_dmg.sh . "TrnL Play.app"
           if [ "${GITHUB_REF#refs/tags/v}" != "$GITHUB_REF" ]; then
             have="$(plutil -extract CFBundleShortVersionString raw "TrnL Play.app/Contents/Info.plist")"
             [ "$have" = "${GITHUB_REF#refs/tags/v}" ] || { echo "trnl_play/version.iyi is $have, the tag $GITHUB_REF"; exit 1; }
@@ -292,6 +293,8 @@ jobs:
           path: |
             TrnLPlay-mac.zip
             TrnLPlay-mac.zip.sha256
+            TrnLPlay-mac.dmg
+            TrnLPlay-mac.dmg.sha256
           if-no-files-found: error
 
   # A tag v* makes a GitHub Release with the exe and the Mac app that passed the
