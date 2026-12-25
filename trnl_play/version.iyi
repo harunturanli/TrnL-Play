@@ -1,0 +1,5 @@
+# TrnL Play's version, shown in Settings. It must be the one assets/TrnLPlay.rc
+# gives the exe; CI checks both against the tag.
+module trnl_play/version
+
+pub VERSION = "1.1.0"

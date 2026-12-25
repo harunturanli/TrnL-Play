@@ -1,0 +1,139 @@
+module dev/look_check
+
+import trnl_play/covers::{cover_url}
+import trnl_play/shots::{shots_tracks}
+import trnl_play/style::{STYLE, TYPES}
+import github.com/tuntii/kilim/kilim/css::{Stylesheet, StyleError}
+import trnl_play/listening::{heat, minutes_7d, level, prune, weekday}
+import trnl_play/shelf::{step_card}
+import trnl_play/island::{spring, lyric_at}
+import trnl_play/lyrics::{Line}
+import trnl_play/fit::{fit, digits, digits_width}
+import github.com/tuntii/kilim/kilim/canvas::{Color, Font}
+import github.com/tuntii/kilim/kilim/geom::{Size}
+import github.com/tuntii/kilim/kilim/testing::{RecordCanvas}
+
+# What of the look needs no window: the screenshots' made-up library, the
+# stylesheet, the sidebar's listening numbers, the shelves' keys, the island's
+# spring, and texts cut to a width.
+def main : Int32
+  t = shots_tracks
+  return fail("the made-up library has #{t.size} songs") unless t.size == 18
+  bad = t.find { |x| cover_url(x.thumb).empty? }
+  return fail("a made-up cover has no address: #{bad.thumb}") if bad
+  # The app's stylesheet parses, with TrnL Play's own types.
+  sheet = Stylesheet.parse(STYLE, TYPES)
+  return fail("the stylesheet, line #{sheet.line}, col #{sheet.col}: #{sheet.message}") if sheet.is_a?(StyleError)
+  # The sidebar's week: a Monday 10:00, the hour before, a Tuesday midnight
+  # six days back, and an hour just out of the week.
+  h = (4_i64 + 7_i64 * 1000) * 24 + 10
+  return fail("weekday of the test hour is #{weekday(h)}") unless weekday(h) == 0
+  log = {h => 1800, h - 1 => 600, h - 24 * 6 - 10 => 120, h - 24 * 7 => 999} of Int64 => Int32
+  m = heat(log, h)
+  return fail("heat has #{m.size} rows") unless m.size == 7 && m.all? { |r| r.size == 24 }
+  return fail("heat at Monday 10:00 is #{m[0][10]}") unless m[0][10] == 1800
+  return fail("heat at Monday 9:00 is #{m[0][9]}") unless m[0][9] == 600
+  return fail("heat at Tuesday 0:00 is #{m[1][0]}") unless m[1][0] == 120
+  return fail("an hour out of the week counted") unless m.sum { |r| r.sum } == 2520
+  return fail("minutes in the week: #{minutes_7d(log, h)}") unless minutes_7d(log, h) == 42
+  return fail("levels") unless level(0, 1800) == 0 && level(1, 1800) == 1 && level(900, 1800) == 2 && level(1800, 1800) == 4
+  pruned = prune(log, h)
+  return fail("prune kept #{pruned.size}") unless pruned.size == 3 && !pruned.has_key?(h - 24 * 7)
+  return fail("prune kept an hour ahead of now") if prune({h + 5 => 60, h => 30}, h).has_key?(h + 5)
+  # Keys on the shelves: shelves of 5, 1 and 3 cards.
+  sizes = [5, 1, 3]
+  return fail("right") unless step_card({0, 1}, "right", sizes) == {0, 2}
+  return fail("right at the end") unless step_card({0, 4}, "right", sizes) == {0, 4}
+  return fail("left at the start") unless step_card({0, 0}, "left", sizes) == {0, 0}
+  return fail("down keeps the column, clamped") unless step_card({0, 3}, "down", sizes) == {1, 0}
+  return fail("down again") unless step_card({1, 0}, "down", sizes) == {2, 0}
+  return fail("down from the last shelf") unless step_card({2, 2}, "down", sizes) == {2, 2}
+  return fail("up") unless step_card({2, 2}, "up", sizes) == {1, 0}
+  return fail("up skips an empty shelf") unless step_card({2, 1}, "up", [2, 0, 3]) == {0, 1}
+  # The island's spring: from 0, past 1 by about 6%, and back to 1.
+  return fail("spring(0) is #{spring(0.0)}") unless spring(0.0) == 0.0
+  return fail("spring(1) is #{spring(1.0)}") unless spring(1.0) == 1.0
+  peak = (0..100).to_a.max_of { |k| spring(k / 100.0) }
+  return fail("the spring's peak is #{peak}") unless peak > 1.04 && peak < 1.08
+  return fail("spring(0.98) is #{spring(0.98)}") unless (spring(0.98) - 1.0).abs < 0.01
+  # The sung line: the last one started, nothing before the first.
+  lines = [Line.new("one", 1000), Line.new("two", 5000), Line.new("", 8000), Line.new("three", 9000)]
+  return fail("before the first line") unless lyric_at(lines, 500) == ""
+  return fail("the first line") unless lyric_at(lines, 1000) == "one"
+  return fail("the second line") unless lyric_at(lines, 7000) == "two"
+  return fail("a gap") unless lyric_at(lines, 8500) == ""
+  return fail("the last line") unless lyric_at(lines, 60000) == "three"
+  return fail("untimed lyrics") unless lyric_at([Line.new("x")], 5000) == ""
+  # Times and row numbers in pairs of digits, one after another; a letter is
+  # 8 px wide here.
+  {"0:07" => "0: 07", "12:34" => "12: 34", "1:02:05" => "1: 02: 05", "7" => "7", "42" => "42", "123" => "1 23", "1500" => "15 00"}.each do |s, pairs|
+    c = RecordCanvas.new
+    digits(c, 10_f32, 0_f32, s, Color.new(0_u8, 0_u8, 0_u8, 255_u8))
+    x = 10_f32
+    want = pairs.split(" ").map do |t|
+      call = "text #{x},0.0,#{t}"
+      x += t.size * 8
+      call
+    end
+    return fail("#{s} is drawn as #{c.calls}") unless c.calls == want
+    return fail("#{s} is #{digits_width(c, s)} wide") unless digits_width(c, s) == s.size * 8
+  end
+  if why = cuts
+    return fail(why)
+  end
+  puts "look: ok"
+  0
+end
+
+# A canvas whose letters move closer together, as a real font's do: half a
+# pixel after each of these.
+CLOSE = "ATVYFPLKkry.,:\"'"
+
+class Kerned < RecordCanvas
+  pub def measure(s : String) : Size
+    measure(s, Font.new)
+  end
+
+  pub def measure(s : String, font : Font) : Size
+    w = 0_f32
+    near = false
+    s.each_char do |ch|
+      w += near ? 7.5_f32 : 8_f32
+      near = CLOSE.includes?(ch.to_s)
+    end
+    Size.new(w, 16_f32)
+  end
+end
+
+# A text that fits is never cut, whatever its letters add up to, nor when its
+# box lacks a hair of its width; one that does not fit is cut where as much of
+# it as can be is left. Half a pixel out of the box counts as in it.
+def cuts : String?
+  c = Kerned.new
+  ["Ara", "Tema", "Temizle", "T.A.T.U.", "AVATAR", "Yerine koy", "YouTube Music", "Şarkıyı çal", "i", "",
+   "Yerine koy: beğenilenler, listeler, geçmiş ve ayarlar yedektekiler olur.", "A Very Long Title, by T. Rex: Live (Remastered)"].each do |s|
+    whole = c.measure(s).w
+    [whole, whole - 0.01_f32].each { |w| return "#{s.inspect} in a box as wide as it is becomes #{fit(c, s, w).inspect}" unless fit(c, s, w) == s }
+    w = whole - 1
+    while w > 0
+      t = fit(c, s, w)
+      most = "…"
+      n = 0
+      s.each_char do |ch|
+        n += ch.bytesize
+        longer = "#{s[0, n]}…"
+        most = longer if n < s.bytesize && c.measure(longer).w <= w + 0.5
+      end
+      return "#{s.inspect} in #{w} px becomes #{t.inspect}, where #{most.inspect} fits" unless t == most
+      w -= 3.5_f32
+    end
+  end
+  nil
+end
+
+def fail(why : String) : Int32
+  puts "look check FAIL: #{why}"
+  1
+end
+
+exit main

@@ -1,0 +1,952 @@
+# YouTube Music search, in iyi alone: one POST to the InnerTube API the
+# music.youtube.com web client uses, with the "songs" filter, and one more per
+# further page, with the continuation token the page before ended with.
+# `fetch` and `fetch_more` run on a worker thread and answer the response body
+# (a String, so Share); `parse_page` turns it into tracks on the UI thread.
+#
+# The API is undocumented. If YouTube changes the response shape, `parse`
+# answers fewer tracks or none, and says so; it never panics on it.
+
+module trnl_play/search
+
+import std/http::{Response, HTTPError}
+import std/json::{JSON, Any}
+import std/socket::{SocketError}
+import trnl_play/net::{Lines, request}
+import trnl_play/slim::{slim}
+import trnl_play/attempt::{attempt}
+import std/uri::{URI}
+import trnl_play/music::{Track}
+import trnl_play/lyrics
+
+# An answer that starts with this is an error message, not a response body.
+pub ERROR_MARK = "!"
+
+ENDPOINT = "https://music.youtube.com/youtubei/v1/search?prettyPrint=false"
+pub BROWSE = "https://music.youtube.com/youtubei/v1/browse?prettyPrint=false"
+# The watch page's queue: a radio's songs come from here.
+pub NEXT = "https://music.youtube.com/youtubei/v1/next?prettyPrint=false"
+CLIENT_VERSION = "1.20241127.01.00"
+# The "Songs" filter of the search page.
+SONGS = "EgWKAQIIAWoMEA4QChADEAQQCRAF"
+# The search page's other filters: artists, albums and community playlists.
+pub KINDS = ["songs", "artists", "albums", "playlists"]
+# The filter of a kind of search; songs for one it does not know.
+pub def filter(kind : String) : String
+  case kind
+  when "artists"   then "EgWKAQIgAWoMEA4QChADEAQQCRAF"
+  when "albums"    then "EgWKAQIYAWoMEA4QChADEAQQCRAF"
+  when "playlists" then "EgeKAQQoAEABagwQDhAKEAMQBBAJEAU="
+  else                  SONGS
+  end
+end
+SEPARATOR = " • "
+
+# What the window asks the search worker for: the first page of *query*, or,
+# with a *token*, the page that token leads to. *gen* is the window's search
+# number, so an answer to an older search can be told and dropped. With a
+# *list* (a playlist id) it is that playlist's first page, or with a token
+# its next one, instead of a search. With a *radio* (a song's id) it is the
+# radio of that song, or with a token its next page. With *lyrics* (a song's
+# id) it is that song's lyrics (trnl_play/lyrics). With a *page* (an artist's
+# "UC…" or an album's "MPREb_…") it is that page.
+pub struct Ask
+  getter query : String
+  getter token : String
+  getter gen : Int32
+  getter list : String
+  getter radio : String
+  getter lyrics : String
+  getter page : String
+  getter song : String
+  # A search for these (KINDS; "" is songs) rather than songs.
+  getter kind : String
+  # The home page, or with a token its next shelves; those need the visitor
+  # id the first page came with.
+  getter home : Bool
+  getter visitor : String
+  # A mix for the home page: the radio of this song.
+  getter mix : String
+  # The language and the country YouTube Music answers for: names of
+  # shelves and kinds, and what it suggests.
+  getter hl : String
+  getter gl : String
+
+  def initialize(@query : String, @token : String, @gen : Int32, @list : String = "", @radio : String = "", @lyrics : String = "",
+                 @page : String = "", @song : String = "", @kind : String = "", @home : Bool = false, @visitor : String = "",
+                 @mix : String = "", @hl : String = "tr", @gl : String = "TR")
+  end
+
+  pub def more? : Bool
+    !@token.empty?
+  end
+end
+
+# The worker's answer to an Ask: a response body, or ERROR_MARK + a code.
+pub struct Answer
+  getter body : String
+  getter more : Bool
+  getter gen : Int32
+  getter list : String
+  getter radio : String
+  getter lyrics : String
+  getter page : String
+  getter song : String
+  getter kind : String
+  getter home : Bool
+  getter mix : String
+
+  def initialize(@body : String, @more : Bool, @gen : Int32, @list : String = "", @radio : String = "", @lyrics : String = "",
+                 @page : String = "", @song : String = "", @kind : String = "", @home : Bool = false, @mix : String = "")
+  end
+end
+
+# A page of songs, and the token for the next page ("" on the last).
+pub class Page
+  getter tracks : Array(Track)
+  getter token : String
+
+  def initialize(@tracks : Array(Track), @token : String)
+  end
+end
+
+# The answer to *ask*, on the worker thread and over its *lines*; an error like
+# any other when something in here panics, so the next ask is still answered.
+pub def answer(ask : Ask, lines : Lines) : Answer
+  got = attempt { answer_to(ask, lines) }
+  return got if got.is_a?(Answer)
+  Answer.new("#{ERROR_MARK}search_broken\t#{got.message}", ask.more?, ask.gen, ask.list, ask.radio, ask.lyrics,
+    ask.page, ask.song, ask.kind, ask.home || !ask.mix.empty?, ask.mix)
+end
+
+def answer_to(ask : Ask, lines : Lines) : Answer
+  unless ask.mix.empty?
+    return Answer.new(fetch_radio(ask.mix, ask.hl, ask.gl, lines), false, ask.gen, home: true, mix: ask.mix)
+  end
+  if ask.home
+    return Answer.new(fetch_home(ask.token, ask.visitor, ask.hl, ask.gl, lines), ask.more?, ask.gen, home: true)
+  end
+  unless ask.song.empty?
+    return Answer.new(fetch_song(ask.song, ask.hl, ask.gl, lines), false, ask.gen, song: ask.song)
+  end
+  unless ask.page.empty?
+    return Answer.new(fetch_page(ask.page, ask.hl, ask.gl, lines), false, ask.gen, page: ask.page)
+  end
+  unless ask.lyrics.empty?
+    return Answer.new(TrnlPlay::Lyrics.fetch(ask.lyrics, lines), false, ask.gen, lyrics: ask.lyrics)
+  end
+  unless ask.radio.empty?
+    body = ask.more? ? fetch_more(ask.token, ask.hl, ask.gl, NEXT, lines) : fetch_radio(ask.radio, ask.hl, ask.gl, lines)
+    return Answer.new(body, ask.more?, ask.gen, radio: ask.radio)
+  end
+  unless ask.list.empty?
+    body = ask.more? ? fetch_more(ask.token, ask.hl, ask.gl, BROWSE, lines) : fetch_list(ask.list, ask.hl, ask.gl, lines)
+    return Answer.new(body, ask.more?, ask.gen, ask.list)
+  end
+  body = ask.more? ? fetch_more(ask.token, ask.hl, ask.gl, lines: lines) : fetch(ask.query, ask.hl, ask.gl, filter(ask.kind), lines)
+  Answer.new(body, ask.more?, ask.gen, kind: ask.kind)
+end
+
+# The playlist id in a link (music.youtube.com or youtube.com, "playlist?list="
+# or "watch?v=…&list=") or given alone; nil when *text* is not one. Mixes
+# ("RD…") are made for one listener at a time and cannot be read as a list.
+pub def playlist_id(text : String) : String?
+  t = text.strip
+  id = ""
+  if t.includes?("://") || t.starts_with?("music.youtube.com") || t.starts_with?("youtube.com") || t.starts_with?("www.youtube.com")
+    return nil unless t.includes?("youtube.com/") || t.includes?("youtu.be/")
+    query = t.split("?", 2)
+    return nil if query.size < 2
+    query[1].split("#")[0].split("&").each do |pair|
+      kv = pair.split("=", 2)
+      id = kv[1] if kv.size == 2 && kv[0] == "list"
+    end
+  elsif t.starts_with?("PL") || t.starts_with?("OLAK5uy_")
+    id = t
+  end
+  id = id[2, id.size - 2] if id.starts_with?("VL")
+  return nil if id.size < 10 || id.starts_with?("RD")
+  return nil unless id.chars.all? { |ch| ch.ascii_letter? || ch.ascii_number? || ch == '-' || ch == '_' }
+  id
+end
+
+# The first page of playlist *id* (up to 100 songs, with its name).
+pub def fetch_list(id : String, hl : String = "tr", gl : String = "TR", lines : Lines? = nil) : String
+  post(%({"context":{"client":{"clientName":"WEB_REMIX","clientVersion":"#{CLIENT_VERSION}",) +
+       %("hl":#{JSON.to_json(hl)},"gl":#{JSON.to_json(gl)}}},) +
+       %("browseId":#{JSON.to_json("VL" + id)}}), BROWSE, lines: lines)
+end
+
+# What YouTube Music shows for song *id* when it is played: its row there
+# has the song's own Go to artist and Go to album (parse_song_pages).
+pub def fetch_song(id : String, hl : String = "tr", gl : String = "TR", lines : Lines? = nil) : String
+  post(%({"context":{"client":{"clientName":"WEB_REMIX","clientVersion":"#{CLIENT_VERSION}",) +
+       %("hl":#{JSON.to_json(hl)},"gl":#{JSON.to_json(gl)}}},) +
+       %("videoId":#{JSON.to_json(id)},"isAudioOnly":true}), NEXT, lines: lines)
+end
+
+# Song *id*'s artist page and album page, from the Go to artist and Go to
+# album of its menu, as YouTube Music has them; "" for one it has not (a
+# video has no album, and one put up by a user no artist). nil when the
+# answer has no row for the song at all.
+pub def parse_song_pages(body : String, id : String) : {String, String}?
+  j = JSON.parse?(body)
+  return nil if j.nil?
+  panel = j.dig?("contents", "singleColumnMusicWatchNextResultsRenderer", "tabbedRenderer",
+    "watchNextTabbedResultsRenderer", "tabs", 0, "tabRenderer", "content",
+    "musicQueueRenderer", "content", "playlistPanelRenderer")
+  return nil if panel.nil?
+  items(panel["contents"]?).each do |row|
+    r = row["playlistPanelVideoRenderer"]? || row.dig?("playlistPanelVideoWrapperRenderer", "primaryRenderer", "playlistPanelVideoRenderer")
+    next if r.nil? || str(r["videoId"]?) != id
+    artist = ""
+    album = ""
+    items(r.dig?("menu", "menuRenderer", "items")).each do |it|
+      b = str(it.dig?("menuNavigationItemRenderer", "navigationEndpoint", "browseEndpoint", "browseId")) || ""
+      if b.starts_with?("UC") && artist.empty?
+        artist = b
+      elsif b.starts_with?("MPREb") && album.empty?
+        album = b
+      end
+    end
+    return {artist, album}
+  end
+  nil
+end
+
+# An artist's page ("UC…") or an album's ("MPREb_…").
+pub def fetch_page(id : String, hl : String = "tr", gl : String = "TR", lines : Lines? = nil) : String
+  post(%({"context":{"client":{"clientName":"WEB_REMIX","clientVersion":"#{CLIENT_VERSION}",) +
+       %("hl":#{JSON.to_json(hl)},"gl":#{JSON.to_json(gl)}}},) +
+       %("browseId":#{JSON.to_json(id)}}), BROWSE, lines: lines)
+end
+
+# The first page of the radio of song *id*: about 50 songs, *id* the first.
+pub def fetch_radio(id : String, hl : String = "tr", gl : String = "TR", lines : Lines? = nil) : String
+  post(%({"context":{"client":{"clientName":"WEB_REMIX","clientVersion":"#{CLIENT_VERSION}",) +
+       %("hl":#{JSON.to_json(hl)},"gl":#{JSON.to_json(gl)}}},) +
+       %("videoId":#{JSON.to_json(id)},"playlistId":#{JSON.to_json("RDAMVM" + id)},) +
+       %("params":"wAEB","isAudioOnly":true}), NEXT, lines: lines)
+end
+
+# The response body for *query*, or ERROR_MARK + a message code (see
+# trnl_play/lang: a key, then a tab and the detail when there is one).
+pub def fetch(query : String, hl : String = "tr", gl : String = "TR", filter : String = SONGS, lines : Lines? = nil) : String
+  post(%({"context":{"client":{"clientName":"WEB_REMIX","clientVersion":"#{CLIENT_VERSION}",) +
+       %("hl":#{JSON.to_json(hl)},"gl":#{JSON.to_json(gl)}}},) +
+       %("query":#{JSON.to_json(query)},"params":#{JSON.to_json(filter)}}), lines: lines)
+end
+
+# YouTube Music's home page for a visitor who is not signed in, or with a
+# *token* its next shelves, which come only with the *visitor* id the first
+# page gave (parse_home).
+pub def fetch_home(token : String = "", visitor : String = "", hl : String = "tr", gl : String = "TR", lines : Lines? = nil) : String
+  context = %({"context":{"client":{"clientName":"WEB_REMIX","clientVersion":"#{CLIENT_VERSION}",) +
+            %("hl":#{JSON.to_json(hl)},"gl":#{JSON.to_json(gl)}}})
+  return post(context + %(,"browseId":"FEmusic_home"}), BROWSE, lines: lines) if token.empty?
+  t = URI.encode(token, space_to_plus: true)
+  post(context + "}", "#{BROWSE}&ctoken=#{t}&continuation=#{t}&type=next", visitor, lines)
+end
+
+# The page after the one that ended with *token*; the same answer shape as fetch.
+pub def fetch_more(token : String, hl : String = "tr", gl : String = "TR", endpoint : String = ENDPOINT, lines : Lines? = nil) : String
+  post(%({"context":{"client":{"clientName":"WEB_REMIX","clientVersion":"#{CLIENT_VERSION}",) +
+       %("hl":#{JSON.to_json(hl)},"gl":#{JSON.to_json(gl)}}},) +
+       %("continuation":#{JSON.to_json(token)}}), endpoint, lines: lines)
+end
+
+# YouTube Music's answer to *body*, without what is not read of it (trnl_play/slim).
+def post(body : String, endpoint : String = ENDPOINT, visitor : String = "", lines : Lines? = nil) : String
+  headers = {
+    "Content-Type" => "application/json",
+    "Origin"       => "https://music.youtube.com",
+    "User-Agent"   => "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+  }
+  headers["X-Goog-Visitor-Id"] = visitor unless visitor.empty?
+  r = lines ? lines.request("POST", endpoint, headers, body, timeout_ms: 15000) : request("POST", endpoint, headers, body, timeout_ms: 15000)
+  case r
+  in Response
+    return slim(r.body) if r.status == 200
+    "#{ERROR_MARK}search_status\t#{r.status}"
+  in HTTPError
+    "#{ERROR_MARK}search_http\t#{r.reason}"
+  in SocketError
+    "#{ERROR_MARK}search_net\t#{r.message}"
+  in Cancelled
+    "#{ERROR_MARK}cancelled"
+  end
+end
+
+# The songs in a search response, in its order.
+pub def parse(body : String) : Array(Track)
+  parse_page(body).tracks
+end
+
+# The songs in a search response or a further page, and the next page's token.
+pub def parse_page(body : String) : Page
+  tracks = [] of Track
+  token = ""
+  j = JSON.parse?(body)
+  return Page.new(tracks, token) if j.nil?
+  shelves = [] of Any
+  if more = j.dig?("continuationContents", "musicShelfContinuation")
+    shelves << more
+  elsif sections = j.dig?("contents", "tabbedSearchResultsRenderer", "tabs", 0, "tabRenderer", "content", "sectionListRenderer", "contents")
+    (sections.as_a? || [] of Any).each do |section|
+      if shelf = section["musicShelfRenderer"]?
+        shelves << shelf
+      end
+    end
+  end
+  shelves.each do |shelf|
+    if items = shelf["contents"]?
+      (items.as_a? || [] of Any).each do |item|
+        r = item["musicResponsiveListItemRenderer"]?
+        next if r.nil?
+        if t = track(r)
+          tracks << t
+        end
+      end
+    end
+    if next_token = str(shelf.dig?("continuations", 0, "nextContinuationData", "continuation"))
+      token = next_token
+    end
+  end
+  Page.new(tracks, token)
+end
+
+# A page of a playlist: its name (on the first page only), its songs and the
+# next page's token. found is false when YouTube Music sent no list at all:
+# the playlist is private, deleted or never was.
+pub class ListPage < Page
+  getter name : String
+  getter found : Bool
+
+  def initialize(tracks : Array(Track), token : String, @name : String, @found : Bool)
+    super(tracks, token)
+  end
+end
+
+pub def parse_list(body : String) : ListPage
+  tracks = [] of Track
+  token = ""
+  name = ""
+  j = JSON.parse?(body)
+  return ListPage.new(tracks, token, name, false) if j.nil?
+  items = [] of Any
+  found = false
+  if acts = j["onResponseReceivedActions"]?
+    (acts.as_a? || [] of Any).each do |act|
+      if more = act.dig?("appendContinuationItemsAction", "continuationItems")
+        found = true
+        items.concat(more.as_a? || [] of Any)
+      end
+    end
+  elsif two = j.dig?("contents", "twoColumnBrowseResultsRenderer")
+    if shelf = two.dig?("secondaryContents", "sectionListRenderer", "contents", 0, "musicPlaylistShelfRenderer")
+      found = true
+      if rows = shelf["contents"]?
+        items.concat(rows.as_a? || [] of Any)
+      end
+    end
+    if head = two.dig?("tabs", 0, "tabRenderer", "content", "sectionListRenderer", "contents", 0)
+      h = head["musicResponsiveHeaderRenderer"]? || head["musicEditablePlaylistDetailHeaderRenderer"]?
+      if h
+        if title = h.dig?("title", "runs")
+          name = (title.as_a? || [] of Any).map { |x| str(x["text"]?) || "" }.join
+        end
+      end
+    end
+  end
+  items.each do |item|
+    if r = item["musicResponsiveListItemRenderer"]?
+      if t = list_track(r)
+        tracks << t
+      end
+    elsif next_token = str(item.dig?("continuationItemRenderer", "continuationEndpoint", "continuationCommand", "token"))
+      token = next_token
+    end
+  end
+  # An album's list ("OLAK5uy_…") comes with no header: its songs' album names it.
+  if name.strip.empty? && !j["onResponseReceivedActions"]? && !tracks.empty?
+    name = tracks[0].album
+  end
+  ListPage.new(tracks, token, name.strip, found)
+end
+
+# A page of a radio: the first one is in the watch page's queue panel, a
+# further one in a continuation of it. Its token leads to the next page; a
+# radio does not end.
+pub def parse_radio(body : String) : Page
+  tracks = [] of Track
+  token = ""
+  j = JSON.parse?(body)
+  return Page.new(tracks, token) if j.nil?
+  panel = j.dig?("continuationContents", "playlistPanelContinuation") ||
+          j.dig?("contents", "singleColumnMusicWatchNextResultsRenderer", "tabbedRenderer",
+            "watchNextTabbedResultsRenderer", "tabs", 0, "tabRenderer", "content",
+            "musicQueueRenderer", "content", "playlistPanelRenderer")
+  return Page.new(tracks, token) if panel.nil?
+  if rows = panel["contents"]?
+    (rows.as_a? || [] of Any).each do |row|
+      if r = row["playlistPanelVideoRenderer"]?
+        if t = radio_track(r)
+          tracks << t
+        end
+      end
+    end
+  end
+  token = str(panel.dig?("continuations", 0, "nextRadioContinuationData", "continuation")) || ""
+  Page.new(tracks, token)
+end
+
+# One row of a radio: the title; a byline "Artist[, Artist] • Album • 2012",
+# its album linked to an album page (a video's byline has none); the length.
+def radio_track(r : Any) : Track?
+  id = str(r["videoId"]?)
+  return nil if id.nil? || id.empty?
+  title = items(r.dig?("title", "runs")).map { |x| str(x["text"]?) || "" }.join
+  return nil if title.empty?
+  parts = items(r.dig?("longBylineText", "runs"))
+  artist = ""
+  album = ""
+  artist_id = ""
+  album_id = ""
+  before_dot = true
+  parts.each do |x|
+    text = str(x["text"]?) || ""
+    if text == SEPARATOR
+      before_dot = false
+      next
+    end
+    artist += text if before_dot
+    case page_type(x)
+    when "MUSIC_PAGE_TYPE_ALBUM"
+      album = text
+      album_id = browse_id(x)
+    when "MUSIC_PAGE_TYPE_ARTIST"
+      artist_id = browse_id(x) if artist_id.empty?
+    end
+  end
+  seconds = 0
+  if text = str(r.dig?("lengthText", "runs", 0, "text"))
+    seconds = duration(text) || 0
+  end
+  thumb = ""
+  if list = r.dig?("thumbnail", "thumbnails")
+    if last = (list.as_a? || [] of Any).last?
+      thumb = str(last["url"]?) || ""
+    end
+  end
+  Track.new(id, title, artist, album, seconds, thumb, artist_id, album_id)
+end
+
+# Something to open rather than a song: an artist ("artist", a "UC…" page),
+# an album ("album", "MPREb_…") or a playlist ("playlist", its id without
+# "VL"); or a song ("song") with its track. subtitle is what YouTube Music
+# writes under the name.
+pub struct Card
+  getter kind : String
+  getter id : String
+  getter title : String
+  getter subtitle : String
+  getter thumb : String
+  getter track : Track?
+
+  def initialize(@kind : String, @id : String, @title : String, @subtitle : String, @thumb : String, @track : Track? = nil)
+  end
+end
+
+# A named row of cards on the home page.
+pub class Shelf
+  getter title : String
+  getter cards : Array(Card)
+
+  def initialize(@title : String, @cards : Array(Card))
+  end
+end
+
+# The kind of card a browse endpoint opens, and its page; nil for others.
+def card_target(nav : Any?) : {String, String}?
+  return nil if nav.nil?
+  id = str(nav.dig?("browseEndpoint", "browseId")) || ""
+  kind = case str(nav.dig?("browseEndpoint", "browseEndpointContextSupportedConfigs", "browseEndpointContextMusicConfig", "pageType"))
+         when "MUSIC_PAGE_TYPE_ARTIST"   then "artist"
+         when "MUSIC_PAGE_TYPE_ALBUM"    then "album"
+         when "MUSIC_PAGE_TYPE_PLAYLIST" then "playlist"
+         else                                 ""
+         end
+  return nil if kind.empty? || id.empty?
+  id = id[2, id.size - 2] if kind == "playlist" && id.starts_with?("VL")
+  {kind, id}
+end
+
+# The largest of a list of thumbnails.
+def thumb_of(list : Any?) : String
+  (last = items(list).last?) ? (str(last["url"]?) || "") : ""
+end
+
+# The artists, albums or playlists of a filtered search, or a further page,
+# and the next page's token.
+pub def parse_cards(body : String) : {Array(Card), String}
+  cards = [] of Card
+  token = ""
+  j = JSON.parse?(body)
+  return {cards, token} if j.nil?
+  shelves = [] of Any
+  if more = j.dig?("continuationContents", "musicShelfContinuation")
+    shelves << more
+  else
+    items(j.dig?("contents", "tabbedSearchResultsRenderer", "tabs", 0, "tabRenderer", "content", "sectionListRenderer", "contents")).each do |section|
+      if shelf = section["musicShelfRenderer"]?
+        shelves << shelf
+      end
+    end
+  end
+  shelves.each do |shelf|
+    items(shelf["contents"]?).each do |item|
+      r = item["musicResponsiveListItemRenderer"]?
+      next if r.nil?
+      target = card_target(r["navigationEndpoint"]?)
+      next if target.nil?
+      columns = items(r["flexColumns"]?)
+      next if columns.empty?
+      title = runs(columns[0]).map { |x| str(x["text"]?) || "" }.join.strip
+      next if title.empty?
+      sub = columns.size > 1 ? runs(columns[1]).map { |x| str(x["text"]?) || "" }.join.strip : ""
+      cards << Card.new(target[0], target[1], title, sub, thumb_of(r.dig?("thumbnail", "musicThumbnailRenderer", "thumbnail", "thumbnails")))
+    end
+    if next_token = str(shelf.dig?("continuations", 0, "nextContinuationData", "continuation"))
+      token = next_token
+    end
+  end
+  {cards, token}
+end
+
+# The home page's shelves, or a further page of them: each a name and its
+# cards; then the next page's token ("" on the last) and, on the first page,
+# the visitor id the next pages need.
+pub class Home
+  getter shelves : Array(Shelf)
+  getter token : String
+  getter visitor : String
+
+  def initialize(@shelves : Array(Shelf), @token : String, @visitor : String)
+  end
+end
+
+pub def parse_home(body : String) : Home
+  shelves = [] of Shelf
+  j = JSON.parse?(body)
+  return Home.new(shelves, "", "") if j.nil?
+  visitor = str(j.dig?("responseContext", "visitorData")) || ""
+  list = j.dig?("continuationContents", "sectionListContinuation") ||
+         j.dig?("contents", "singleColumnBrowseResultsRenderer", "tabs", 0, "tabRenderer", "content", "sectionListRenderer")
+  return Home.new(shelves, "", visitor) if list.nil?
+  items(list["contents"]?).each do |section|
+    shelf = section["musicCarouselShelfRenderer"]?
+    next if shelf.nil?
+    title = items(shelf.dig?("header", "musicCarouselShelfBasicHeaderRenderer", "title", "runs")).map { |x| str(x["text"]?) || "" }.join.strip
+    cards = [] of Card
+    items(shelf["contents"]?).each do |item|
+      if r = item["musicTwoRowItemRenderer"]?
+        if c = two_row_card(r)
+          cards << c
+        end
+      elsif r = item["musicResponsiveListItemRenderer"]?
+        if t = home_track(r)
+          cards << Card.new("song", t.id, t.title, t.byline, t.thumb, t)
+        end
+      end
+    end
+    shelves << Shelf.new(title, cards) unless title.empty? || cards.empty?
+  end
+  token = str(list.dig?("continuations", 0, "nextContinuationData", "continuation")) || ""
+  Home.new(shelves, token, visitor)
+end
+
+# A tile on the home page: a playlist, album or artist, or a song or video.
+def two_row_card(r : Any) : Card?
+  title = items(r.dig?("title", "runs")).map { |x| str(x["text"]?) || "" }.join.strip
+  return nil if title.empty?
+  sub_runs = items(r.dig?("subtitle", "runs"))
+  sub = sub_runs.map { |x| str(x["text"]?) || "" }.join.strip
+  thumb = thumb_of(r.dig?("thumbnailRenderer", "musicThumbnailRenderer", "thumbnail", "thumbnails"))
+  nav = r["navigationEndpoint"]?
+  if target = card_target(nav)
+    return Card.new(target[0], target[1], title, sub, thumb)
+  end
+  vid = nav ? (str(nav.dig?("watchEndpoint", "videoId")) || "") : ""
+  return nil if vid.empty?
+  artists = [] of String
+  artist_id = ""
+  sub_runs.each do |x|
+    if page_type(x) == "MUSIC_PAGE_TYPE_ARTIST"
+      artists << (str(x["text"]?) || "")
+      artist_id = browse_id(x) if artist_id.empty?
+    end
+  end
+  artist = artists.empty? ? sub.split(SEPARATOR)[-1] : artists.join(", ")
+  t = Track.new(vid, title, artist, "", 0, thumb, artist_id)
+  Card.new("song", vid, title, t.byline, thumb, t)
+end
+
+# A song row on the home page: the title; the artists, then " • " and its
+# plays; the album.
+def home_track(r : Any) : Track?
+  id = str(r.dig?("playlistItemData", "videoId"))
+  return nil if id.nil? || id.empty?
+  columns = items(r["flexColumns"]?)
+  return nil if columns.empty?
+  title = runs(columns[0]).map { |x| str(x["text"]?) || "" }.join
+  return nil if title.empty?
+  artist = ""
+  artist_id = ""
+  if columns.size > 1
+    runs(columns[1]).each do |x|
+      text = str(x["text"]?) || ""
+      break if text == SEPARATOR
+      artist += text
+      artist_id = browse_id(x) if artist_id.empty? && page_type(x) == "MUSIC_PAGE_TYPE_ARTIST"
+    end
+  end
+  album = ""
+  album_id = ""
+  columns.each do |col|
+    runs(col).each do |x|
+      if page_type(x) == "MUSIC_PAGE_TYPE_ALBUM"
+        album = str(x["text"]?) || ""
+        album_id = browse_id(x)
+      end
+    end
+  end
+  thumb = thumb_of(r.dig?("thumbnail", "musicThumbnailRenderer", "thumbnail", "thumbnails"))
+  Track.new(id, title, artist.strip, album, 0, thumb, artist_id, album_id)
+end
+
+# An album or a single on an artist's page: its page, its name, its kind as
+# YouTube Music says it ("" for an album, "Single", "EP"), its year and cover.
+pub struct Release
+  getter id : String
+  getter title : String
+  getter kind : String
+  getter year : String
+  getter thumb : String
+
+  def initialize(@id : String, @title : String, @kind : String, @year : String, @thumb : String)
+  end
+end
+
+# What TrnL Play shows of an artist's page: the name and picture, the popular
+# songs, the playlist of all their songs ("" without one), and their albums
+# and singles. found is false when the page did not come as an artist's.
+pub class ArtistPage
+  getter name : String
+  getter thumb : String
+  getter songs : Array(Track)
+  getter all_list : String
+  getter releases : Array(Release)
+  getter found : Bool
+
+  def initialize(@name : String, @thumb : String, @songs : Array(Track), @all_list : String, @releases : Array(Release), @found : Bool)
+  end
+end
+
+pub def parse_artist(body : String) : ArtistPage
+  songs = [] of Track
+  releases = [] of Release
+  none = ArtistPage.new("", "", songs, "", releases, false)
+  j = JSON.parse?(body)
+  return none if j.nil?
+  head = j["header"]?
+  return none if head.nil?
+  h = head["musicImmersiveHeaderRenderer"]? || head["musicVisualHeaderRenderer"]?
+  return none if h.nil?
+  name = items(h.dig?("title", "runs")).map { |x| str(x["text"]?) || "" }.join.strip
+  thumb = ""
+  if first = items(h.dig?("thumbnail", "musicThumbnailRenderer", "thumbnail", "thumbnails")).first?
+    thumb = str(first["url"]?) || ""
+  end
+  all_list = ""
+  sections = items(j.dig?("contents", "singleColumnBrowseResultsRenderer", "tabs", 0, "tabRenderer", "content", "sectionListRenderer", "contents"))
+  sections.each do |section|
+    if shelf = section["musicShelfRenderer"]?
+      next unless songs.empty?
+      items(shelf["contents"]?).each do |item|
+        if r = item["musicResponsiveListItemRenderer"]?
+          if t = shelf_track(r)
+            songs << t
+          end
+        end
+      end
+      list = str(shelf.dig?("bottomEndpoint", "browseEndpoint", "browseId")) || ""
+      all_list = list.starts_with?("VL") ? list[2, list.size - 2] : list
+    elsif shelf = section["musicCarouselShelfRenderer"]?
+      items(shelf["contents"]?).each do |item|
+        r = item["musicTwoRowItemRenderer"]?
+        next if r.nil?
+        nav = r["navigationEndpoint"]?
+        next if nav.nil?
+        next unless str(nav.dig?("browseEndpoint", "browseEndpointContextSupportedConfigs", "browseEndpointContextMusicConfig", "pageType")) == "MUSIC_PAGE_TYPE_ALBUM"
+        if rel = release(r)
+          # Editions of one album come under one name and year: one row for them.
+          releases << rel unless releases.any? { |o| o.title == rel.title && o.year == rel.year && o.kind == rel.kind }
+        end
+      end
+    end
+  end
+  ArtistPage.new(name, thumb, songs, all_list, releases, !name.empty?)
+end
+
+# A song on an artist's page: the title, then columns with the artists, the
+# plays and the album, linked to their pages.
+def shelf_track(r : Any) : Track?
+  id = str(r.dig?("playlistItemData", "videoId"))
+  return nil if id.nil? || id.empty?
+  columns = items(r["flexColumns"]?)
+  return nil if columns.empty?
+  title = runs(columns[0]).map { |x| str(x["text"]?) || "" }.join
+  return nil if title.empty?
+  artist = columns.size > 1 ? runs(columns[1]).map { |x| str(x["text"]?) || "" }.join : ""
+  artist_id = columns.size > 1 ? first_page(runs(columns[1]), "MUSIC_PAGE_TYPE_ARTIST") : ""
+  album = ""
+  album_id = ""
+  columns.each do |col|
+    runs(col).each do |x|
+      if page_type(x) == "MUSIC_PAGE_TYPE_ALBUM"
+        album = str(x["text"]?) || ""
+        album_id = browse_id(x)
+      end
+    end
+  end
+  thumb = ""
+  if last = items(r.dig?("thumbnail", "musicThumbnailRenderer", "thumbnail", "thumbnails")).last?
+    thumb = str(last["url"]?) || ""
+  end
+  Track.new(id, title, artist, album, 0, thumb, artist_id, album_id)
+end
+
+def release(r : Any) : Release?
+  id = str(r.dig?("navigationEndpoint", "browseEndpoint", "browseId")) || ""
+  title = items(r.dig?("title", "runs")).map { |x| str(x["text"]?) || "" }.join.strip
+  return nil if id.empty? || title.empty?
+  parts = items(r.dig?("subtitle", "runs")).map { |x| str(x["text"]?) || "" }.reject { |t| t == SEPARATOR }
+  year = ""
+  kind = ""
+  parts.each do |t|
+    if t.size == 4 && t.chars.all?(&.ascii_number?)
+      year = t
+    elsif kind.empty?
+      kind = t
+    end
+  end
+  thumb = ""
+  if last = items(r.dig?("thumbnailRenderer", "musicThumbnailRenderer", "thumbnail", "thumbnails")).last?
+    thumb = str(last["url"]?) || ""
+  end
+  Release.new(id, title, kind, year, thumb)
+end
+
+# An album's page: its name, artist, year and cover, and its songs, which
+# carry those (the page's rows have only a title and a length).
+pub class AlbumPage
+  getter name : String
+  getter artist : String
+  getter artist_id : String
+  getter year : String
+  getter thumb : String
+  getter tracks : Array(Track)
+  getter found : Bool
+
+  def initialize(@name : String, @artist : String, @artist_id : String, @year : String, @thumb : String, @tracks : Array(Track), @found : Bool)
+  end
+end
+
+pub def parse_album(body : String, id : String) : AlbumPage
+  tracks = [] of Track
+  none = AlbumPage.new("", "", "", "", "", tracks, false)
+  j = JSON.parse?(body)
+  return none if j.nil?
+  two = j.dig?("contents", "twoColumnBrowseResultsRenderer")
+  return none if two.nil?
+  h = two.dig?("tabs", 0, "tabRenderer", "content", "sectionListRenderer", "contents", 0, "musicResponsiveHeaderRenderer")
+  return none if h.nil?
+  name = items(h.dig?("title", "runs")).map { |x| str(x["text"]?) || "" }.join.strip
+  strap = items(h.dig?("straplineTextOne", "runs"))
+  artist = strap.map { |x| str(x["text"]?) || "" }.join.strip
+  artist_id = first_page(strap, "MUSIC_PAGE_TYPE_ARTIST")
+  artist_id = strap.map { |x| browse_id(x) }.find { |b| b.starts_with?("UC") } || "" if artist_id.empty?
+  year = ""
+  items(h.dig?("subtitle", "runs")).each do |x|
+    t = str(x["text"]?) || ""
+    year = t if t.size == 4 && t.chars.all?(&.ascii_number?)
+  end
+  thumb = ""
+  if last = items(h.dig?("thumbnail", "musicThumbnailRenderer", "thumbnail", "thumbnails")).last?
+    thumb = str(last["url"]?) || ""
+  end
+  shelf = two.dig?("secondaryContents", "sectionListRenderer", "contents", 0, "musicShelfRenderer")
+  if shelf
+    items(shelf["contents"]?).each do |item|
+      r = item["musicResponsiveListItemRenderer"]?
+      next if r.nil?
+      vid = str(r.dig?("playlistItemData", "videoId"))
+      next if vid.nil? || vid.empty?
+      columns = items(r["flexColumns"]?)
+      next if columns.empty?
+      title = runs(columns[0]).map { |x| str(x["text"]?) || "" }.join
+      next if title.empty?
+      seconds = 0
+      if text = str(r.dig?("fixedColumns", 0, "musicResponsiveListItemFixedColumnRenderer", "text", "runs", 0, "text"))
+        seconds = duration(text) || 0
+      end
+      # A song with guests names them in its second column.
+      own = columns.size > 1 ? runs(columns[1]).map { |x| str(x["text"]?) || "" }.join.strip : ""
+      tracks << Track.new(vid, title, own.empty? ? artist : own, name, seconds, thumb, artist_id, id)
+    end
+  end
+  AlbumPage.new(name, artist, artist_id, year, thumb, tracks, !name.empty?)
+end
+
+# One playlist row: the title, the artists, the album in columns of their
+# own, the length in a fixed column. A song no longer playable has no id.
+def list_track(r : Any) : Track?
+  id = str(r.dig?("playlistItemData", "videoId"))
+  return nil if id.nil? || id.empty?
+  cols = r["flexColumns"]?
+  return nil if cols.nil?
+  columns = cols.as_a? || [] of Any
+  return nil if columns.empty?
+  title = runs(columns[0]).map { |x| str(x["text"]?) || "" }.join
+  return nil if title.empty?
+  artist = columns.size > 1 ? runs(columns[1]).map { |x| str(x["text"]?) || "" }.join : ""
+  artist_id = columns.size > 1 ? first_page(runs(columns[1]), "MUSIC_PAGE_TYPE_ARTIST") : ""
+  # The album is the column linking to one: the third in a playlist, the
+  # fourth in an artist's list of songs, whose third is the plays.
+  album = ""
+  album_id = ""
+  columns.each_with_index do |col, k|
+    next if k < 2 || !album_id.empty?
+    runs(col).each do |x|
+      if page_type(x) == "MUSIC_PAGE_TYPE_ALBUM"
+        album = str(x["text"]?) || ""
+        album_id = browse_id(x)
+      end
+    end
+  end
+  # Without a link, the third column, unless more follow it.
+  if album_id.empty? && columns.size == 3
+    album = runs(columns[2]).map { |x| str(x["text"]?) || "" }.join
+  end
+  seconds = 0
+  if text = str(r.dig?("fixedColumns", 0, "musicResponsiveListItemFixedColumnRenderer", "text", "runs", 0, "text"))
+    seconds = duration(text) || 0
+  end
+  thumb = ""
+  if list = r.dig?("thumbnail", "musicThumbnailRenderer", "thumbnail", "thumbnails")
+    if last = (list.as_a? || [] of Any).last?
+      thumb = str(last["url"]?) || ""
+    end
+  end
+  Track.new(id, title, artist, album, seconds, thumb, artist_id, album_id)
+end
+
+# One result row. Its first column is the title; its second is
+# "Artist[, Artist] • Album • 3:56", the parts linked to their pages.
+def track(r : Any) : Track?
+  id = str(r.dig?("playlistItemData", "videoId"))
+  cols = r["flexColumns"]?
+  return nil if cols.nil?
+  columns = cols.as_a? || [] of Any
+  return nil if columns.empty?
+  title_runs = runs(columns[0])
+  title = title_runs.map { |x| str(x["text"]?) || "" }.join
+  if id.nil? && !title_runs.empty?
+    id = str(title_runs[0].dig?("navigationEndpoint", "watchEndpoint", "videoId"))
+  end
+  return nil if id.nil? || title.empty?
+
+  artists = [] of String
+  album = ""
+  artist_id = ""
+  album_id = ""
+  seconds = 0
+  first = [] of String
+  in_first = true
+  if columns.size > 1
+    runs(columns[1]).each do |x|
+      text = str(x["text"]?) || ""
+      if text == SEPARATOR
+        in_first = false
+        next
+      end
+      first << text if in_first
+      case page_type(x)
+      when "MUSIC_PAGE_TYPE_ARTIST"
+        artists << text
+        artist_id = browse_id(x) if artist_id.empty?
+      when "MUSIC_PAGE_TYPE_ALBUM"
+        album = text
+        album_id = browse_id(x)
+      else
+        if s = duration(text)
+          seconds = s
+        end
+      end
+    end
+  end
+  # An artist without a page of their own is plain text before the first separator.
+  artist = artists.empty? ? first.join : artists.join(", ")
+  thumb = ""
+  if list = r.dig?("thumbnail", "musicThumbnailRenderer", "thumbnail", "thumbnails")
+    if last = (list.as_a? || [] of Any).last?
+      thumb = str(last["url"]?) || ""
+    end
+  end
+  Track.new(id, title, artist, album, seconds, thumb, artist_id, album_id)
+end
+
+# The kind of page a run links to ("MUSIC_PAGE_TYPE_ARTIST", …); nil for none.
+def page_type(x : Any) : String?
+  str(x.dig?("navigationEndpoint", "browseEndpoint", "browseEndpointContextSupportedConfigs", "browseEndpointContextMusicConfig", "pageType"))
+end
+
+# The page a run links to ("UC…", "MPREb_…"); "" for none.
+def browse_id(x : Any) : String
+  str(x.dig?("navigationEndpoint", "browseEndpoint", "browseId")) || ""
+end
+
+# The page of the first run linking to a page of *kind*; "" for none.
+def first_page(list : Array(Any), kind : String) : String
+  list.each { |x| return browse_id(x) if page_type(x) == kind }
+  ""
+end
+
+def runs(column : Any) : Array(Any)
+  r = column.dig?("musicResponsiveListItemFlexColumnRenderer", "text", "runs")
+  return [] of Any if r.nil?
+  r.as_a? || [] of Any
+end
+
+# The elements of a JSON array; none for anything else.
+def items(a : Any?) : Array(Any)
+  return [] of Any if a.nil?
+  a.as_a? || [] of Any
+end
+
+def str(a : Any?) : String?
+  return nil if a.nil?
+  a.as_s?
+end
+
+# "3:56" -> 236, "1:02:05" -> 3725; nil for anything else.
+pub def duration(text : String) : Int32?
+  parts = text.split(':')
+  return nil if parts.size < 2 || parts.size > 3
+  total = 0
+  parts.each do |p|
+    return nil if p.empty? || p.size > 2 || !p.chars.all?(&.ascii_number?)
+    total = total * 60 + p.to_i
+  end
+  total
+end

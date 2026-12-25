@@ -1,0 +1,563 @@
+# What the app remembers between runs: liked songs, the user's own playlists,
+# what was played, the queue and where in it playback stopped, the volume,
+# repeat mode and language. One JSON file, by default
+# %APPDATA%\TrnL Play\library.json (TRNL_PLAY_DATA overrides it).
+#
+# The file is never written in place: a save goes whole into another file,
+# onto the disk, and then takes the old one's name in one step, so a crash or
+# a power cut leaves the old library or the new one, not half of one. Beside
+# it, library.json.bak is the library as it was when TrnL Play last started, and
+# is what `load` goes back to when library.json is damaged or gone.
+
+module trnl_play/store
+
+import std/file::{File}
+import std/json::{JSON, Any}
+import trnl_play/attempt::{attempt}
+import trnl_play/disk
+import std/indexable
+import std/math::{Math}
+import trnl_play/listening
+import trnl_play/music::{Track}
+import trnl_play/song_json::{tracks, str, int, float, list, text}
+
+HISTORY_MAX = 200
+# Searches kept, for the search box to offer again.
+SEARCHES = 20
+# Artists' pictures kept, at most.
+ARTIST_ART = 300
+
+# A playlist of the user's own: a name and songs, each song once.
+pub class Playlist
+  property name : String
+  getter tracks : Array(Track)
+
+  def initialize(@name : String, @tracks : Array(Track) = [] of Track)
+  end
+
+  pub def has?(id : String) : Bool
+    @tracks.any? { |t| t.id == id }
+  end
+
+  # Adds at the end; false when the song is in it already.
+  pub def add(t : Track) : Bool
+    return false if has?(t.id)
+    @tracks << t
+    true
+  end
+
+  pub def remove(i : Int32) : Nil
+    @tracks.delete_at(i) if i >= 0 && i < @tracks.size
+    nil
+  end
+
+  pub def move(from : Int32, to : Int32) : Nil
+    return if from == to || from < 0 || from >= @tracks.size || to < 0 || to >= @tracks.size
+    t = @tracks.delete_at(from)
+    @tracks.insert(to, t)
+    nil
+  end
+
+  # Seconds, all songs together.
+  pub def seconds : Int32
+    @tracks.sum(&.duration)
+  end
+end
+
+# Song *id*, wherever *list* has it, with its artist and album pages filled;
+# true when one changed.
+pub def fill_pages(list : Array(Track), id : String, artist_id : String, album_id : String) : Bool
+  changed = false
+  list.each_with_index do |t, i|
+    next unless t.id == id
+    u = t.with_pages(artist_id, album_id)
+    next if u.artist_id == t.artist_id && u.album_id == t.album_id
+    list[i] = u
+    changed = true
+  end
+  changed
+end
+
+# The songs of *more* that *list* lacks, each once.
+def missing(list : Array(Track), more : Array(Track)) : Array(Track)
+  known = {} of String => Bool
+  list.each { |t| known[t.id] = true }
+  more.select do |t|
+    fresh = !known.has_key?(t.id)
+    known[t.id] = true
+    fresh
+  end
+end
+
+# How many likes, playlists and songs played: what a library has, or a backup
+# brought into one.
+pub struct Counts
+  getter liked : Int32
+  getter playlists : Int32
+  getter history : Int32
+
+  def initialize(@liked : Int32, @playlists : Int32, @history : Int32)
+  end
+
+  pub def none? : Bool
+    @liked == 0 && @playlists == 0 && @history == 0
+  end
+end
+
+# A library as it goes to the disk.
+pub struct Save
+  getter path : String
+  getter body : String
+
+  def initialize(@path : String, @body : String)
+  end
+
+  # nil when written, or a message code; the file is then as it was.
+  pub def write : String?
+    TrnlPlay::Disk.replace(@path, @body, flush: true).nil? ? nil : "library_unsaved\t#{@path}"
+  end
+end
+
+# Writes each save that comes and answers it: "" or a message code. A task of
+# its own, as the disk may take its time and the window is not to wait for it.
+pub def write_saves(saves : Channel(Save), saved : Channel(String)) : Nil
+  loop do
+    case save = saves.receive
+    in Save          then saved.send(save.write || "")
+    in ChannelClosed then break
+    in Cancelled     then break
+    end
+  end
+  nil
+end
+
+pub class Library
+  getter path : String
+  getter liked : Array(Track) = [] of Track
+  getter playlists : Array(Playlist) = [] of Playlist
+
+  # Song *id*'s artist and album pages, learned later, into every place the
+  # library keeps it; true when one changed, so the library is worth saving.
+  pub def fill_pages(id : String, artist_id : String, album_id : String) : Bool
+    changed = TrnlPlay::Store.fill_pages(@liked, id, artist_id, album_id)
+    changed = TrnlPlay::Store.fill_pages(@history, id, artist_id, album_id) || changed
+    changed = TrnlPlay::Store.fill_pages(@queue, id, artist_id, album_id) || changed
+    @playlists.each { |p| changed = TrnlPlay::Store.fill_pages(p.tracks, id, artist_id, album_id) || changed }
+    changed
+  end
+  # Newest first, each song once.
+  getter history : Array(Track) = [] of Track
+  # Seconds listened by local hour (trnl_play/listening), the last week of them:
+  # the sidebar's minutes and heat map. History keeps no times.
+  getter listening : Hash(Int64, Int32) = {} of Int64 => Int32
+  # What was searched for, newest first, each once.
+  getter searches : Array(String) = [] of String
+  # Artists' pictures by their page ("UC…"), from their pages: Home's
+  # artists show them.
+  getter artist_art : Hash(String, String) = {} of String => String
+  property queue : Array(Track) = [] of Track
+  property current : Int32 = -1
+  # Seconds into the current entry.
+  property position : Float64 = 0.0
+  property volume : Int32 = 80
+  # 0 off, 1 the whole queue, 2 one track.
+  property repeat : Int32 = 0
+  # At the end of the queue, go on with a radio of its last song.
+  property autoplay : Bool = true
+  # Songs brought to YouTube's target loudness.
+  property normalize : Bool = true
+  # Seconds the next song fades in over; 0 plays them back to back.
+  property crossfade : Int32 = 0
+  # When the island at the top of the screen shows: 0 never (the default), 1 while TrnL Play's
+  # window is behind others, 2 always (see trnl_play/island).
+  property island : Int32 = 0
+  # "en" or "tr".
+  property lang : String = "en"
+  # "system" (follow Windows), "light" or "dark".
+  property theme : String = "system"
+  # A message code when the file was there but could not be used; saving is
+  # then off, so the file is not written over.
+  getter problem : String = ""
+
+  def initialize(@path : String)
+  end
+
+  # The file the library is kept in.
+  pub def file_path : String
+    @path
+  end
+
+  pub def self.default_path : String
+    if p = Program.env("TRNL_PLAY_DATA")
+      return p
+    end
+    {% if flag?(:darwin) %}
+      "#{Program.env("HOME") || "."}/Library/Application Support/TrnL Play/library.json"
+    {% else %}
+      base = Program.env("APPDATA") || Program.env("HOME") || "."
+      "#{base}/TrnL Play/library.json"
+    {% end %}
+  end
+
+  # The library at *path*, or, that file damaged or gone, the copy of it from
+  # TrnL Play's last start; `problem` then says so.
+  pub def self.load(path : String) : Library
+    bak = "#{path}.bak"
+    there = File.exists?(path)
+    text = there ? File.read?(path) : ""
+    unless text.is_a?(String)
+      l = Library.new(path)
+      l.fail("library_unreadable\t#{path}")
+      return l
+    end
+    if there && (good = parse(path, text))
+      TrnlPlay::Disk.replace(bak, text, flush: true)
+      return good
+    end
+    copy = File.read?(bak)
+    back = copy.is_a?(String) ? parse(path, copy) : nil
+    l = back || Library.new(path)
+    if !there
+      l.fail_soft("library_gone\t#{bak}") if back
+    elsif TrnlPlay::Disk.replace("#{path}.bad", text).nil?
+      l.fail_soft("#{back ? "library_restored" : "library_reset"}\t#{path}.bad")
+    else
+      # The damaged file could not be kept aside, so it is not written over.
+      l.fail("library_unreadable\t#{path}")
+    end
+    l
+  end
+
+  # The library *text* holds; nil when it holds none.
+  def self.parse(path : String, text : String) : Library?
+    j = JSON.parse?(text)
+    h = j ? j.as_h? : nil
+    return nil if h.nil?
+    l = Library.new(path)
+    l.read(h)
+    l
+  end
+
+  # The library in *text*, a file the user chose as a backup; nil when it is
+  # damaged or none. Every library file has these three lists: a file of
+  # another program's has not got them, and would read as an empty library.
+  pub def self.backup(text : String) : Library?
+    got = attempt do
+      j = JSON.parse?(text)
+      h = j ? j.as_h? : nil
+      l = nil
+      if h && ["liked", "history", "queue"].all? { |k| (list = h[k]?) ? !list.as_a?.nil? : false }
+        l = Library.new("")
+        l.read(h)
+      end
+      l
+    end
+    got.is_a?(Panicked) ? nil : got
+  end
+
+  def fail(code : String) : Nil
+    @problem = code
+    @broken = true
+    nil
+  end
+
+  def fail_soft(code : String) : Nil
+    @problem = code
+    nil
+  end
+
+  def read(h : Hash(String, Any)) : Nil
+    @liked = tracks(h["liked"]?)
+    if lists = h["playlists"]?
+      (lists.as_a? || [] of Any).each do |x|
+        ph = x.as_h?
+        next if ph.nil?
+        name = str(ph["name"]?).strip
+        next if name.empty?
+        p = Playlist.new(name)
+        tracks(ph["tracks"]?).each { |t| p.add(t) }
+        @playlists << p
+      end
+    end
+    @history = tracks(h["history"]?)
+    if lh = h["listening"]?
+      (lh.as_h? || {} of String => Any).each do |k, v|
+        hour = (n = k.to_i?) ? n.to_i64 : nil
+        secs = int(v, 0)
+        @listening[hour] = secs if hour && secs > 0
+      end
+    end
+    if arts = h["artist_art"]?
+      if ah = arts.as_h?
+        ah.each do |k, v|
+          u = str(v)
+          @artist_art[k] = u unless u.empty? || @artist_art.size >= ARTIST_ART
+        end
+      end
+    end
+    if list = h["searches"]?
+      (list.as_a? || [] of Any).each do |x|
+        q = str(x)
+        @searches << q unless q.empty? || @searches.size >= SEARCHES
+      end
+    end
+    if nz = h["normalize"]?
+      @normalize = nz.as_bool? != false
+    end
+    @queue = tracks(h["queue"]?)
+    @current = int(h["current"]?, -1)
+    @current = -1 if @current >= @queue.size
+    @position = float(h["position"]?)
+    @volume = Math.min(100, Math.max(0, int(h["volume"]?, 80)))
+    @repeat = Math.min(2, Math.max(0, int(h["repeat"]?, 0)))
+    @crossfade = Math.min(12, Math.max(0, int(h["crossfade"]?, 0)))
+    @island = Math.min(2, Math.max(0, int(h["island"]?, 0)))
+    if a = h["autoplay"]?
+      @autoplay = a.as_bool? != false
+    end
+    lang = str(h["lang"]?)
+    @lang = lang if lang == "en" || lang == "tr"
+    theme = str(h["theme"]?)
+    @theme = theme if theme == "system" || theme == "light" || theme == "dark"
+    mine = JSON.parse(Library.new("").to_json).as_h
+    h.each { |k, v| @others[k] = v.to_json unless mine.has_key?(k) }
+    nil
+  end
+
+  pub def liked?(id : String) : Bool
+    @liked.any? { |t| t.id == id }
+  end
+
+  # Likes or unlikes; true when it is liked now. New likes go first.
+  pub def toggle_like(t : Track) : Bool
+    if liked?(t.id)
+      @liked = @liked.reject { |x| x.id == t.id }
+      false
+    else
+      @liked.insert(0, t)
+      true
+    end
+  end
+
+  # A new, empty playlist at the end of the list.
+  pub def create_playlist(name : String) : Playlist
+    p = Playlist.new(name)
+    @playlists << p
+    p
+  end
+
+  pub def delete_playlist(i : Int32) : Nil
+    @playlists.delete_at(i) if i >= 0 && i < @playlists.size
+    nil
+  end
+
+  # *base*, or "base 2", "base 3"… the first no playlist has yet.
+  pub def free_name(base : String) : String
+    return base unless @playlists.any? { |p| p.name == base }
+    n = 2
+    loop do
+      name = "#{base} #{n}"
+      return name unless @playlists.any? { |p| p.name == name }
+      n += 1
+    end
+  end
+
+  pub def played(t : Track) : Nil
+    @history = @history.reject { |x| x.id == t.id }
+    @history.insert(0, t)
+    while @history.size > HISTORY_MAX
+      @history.pop
+    end
+    nil
+  end
+
+  # *seconds* more listened in *hour*; hours a week older than it go.
+  pub def listen(hour : Int64, seconds : Int32) : Nil
+    return if seconds <= 0
+    @listening[hour] = (@listening[hour]? || 0) + seconds
+    @listening = TrnlPlay::Listening.prune(@listening, hour) if @listening.size > TrnlPlay::Listening::WEEK_HOURS
+    nil
+  end
+
+  pub def clear_history : Nil
+    @history = [] of Track
+    nil
+  end
+
+  # *q* to the front of the searches, once whatever its case.
+  pub def add_search(q : String) : Nil
+    k = q.downcase
+    @searches = @searches.reject { |s| s.downcase == k }
+    @searches.insert(0, q)
+    @searches = @searches[0, SEARCHES] if @searches.size > SEARCHES
+    nil
+  end
+
+  # *url* as the picture of the artist whose page is *id*; true when that
+  # changed it. The oldest go past ARTIST_ART.
+  pub def set_artist_art(id : String, url : String) : Bool
+    return false if id.empty? || url.empty? || @artist_art[id]? == url
+    @artist_art.delete(id)
+    @artist_art.delete(@artist_art.keys.first) if @artist_art.size >= ARTIST_ART
+    @artist_art[id] = url
+    true
+  end
+
+  pub def clear_searches : Nil
+    @searches = [] of String
+    nil
+  end
+
+  pub def counts : Counts
+    Counts.new(@liked.size, @playlists.size, @history.size)
+  end
+
+  # What backup *b* has and this library has not: likes and songs played after
+  # those here, playlists by their name, each with the songs it lacks. Nothing
+  # here goes or changes. The playlists counted are the new and the longer ones.
+  pub def add(b : Library) : Counts
+    liked = missing(@liked, b.liked)
+    @liked.concat(liked)
+    history = missing(@history, b.history)
+    history = history[0, Math.min(history.size, Math.max(0, HISTORY_MAX - @history.size))]
+    @history.concat(history)
+    lists = 0
+    b.playlists.each do |p|
+      if mine = @playlists.find { |x| x.name == p.name }
+        songs = missing(mine.tracks, p.tracks)
+        mine.tracks.concat(songs)
+        lists += 1 unless songs.empty?
+      else
+        @playlists << p
+        lists += 1
+      end
+    end
+    b.searches.each do |q|
+      @searches << q if @searches.size < SEARCHES && !@searches.any? { |s| s.downcase == q.downcase }
+    end
+    Counts.new(liked.size, lists, history.size)
+  end
+
+  # The likes, playlists, songs played, searches and settings of backup *b*
+  # in the place of this library's. The queue goes on, as loud as it is.
+  pub def take(b : Library) : Counts
+    @liked = b.liked
+    @playlists = b.playlists
+    @history = b.history
+    @searches = b.searches
+    @autoplay = b.autoplay
+    @normalize = b.normalize
+    @crossfade = b.crossfade
+    @island = b.island
+    @lang = b.lang
+    @theme = b.theme
+    b.counts
+  end
+
+  # What of backup *b* belongs beside this library's own whichever way it is
+  # restored: the week's listening and artists' pictures.
+  pub def join(b : Library) : Nil
+    b.listening.each { |hour, secs| @listening[hour] = Math.max(@listening[hour]? || 0, Math.min(secs, 3600)) }
+    b.artist_art.each { |id, url| @artist_art[id] ||= url if @artist_art.size < ARTIST_ART }
+    nil
+  end
+
+  # A copy of this library beside it, *stamp* in its name, for the user to go
+  # back to; its path, or nil when it could not be written.
+  pub def set_aside(stamp : String) : String?
+    base = "#{@path.ends_with?(".json") ? @path[0, @path.bytesize - 5] : @path}-#{stamp}"
+    path = "#{base}.json"
+    n = 2
+    while File.exists?(path)
+      path = "#{base}-#{n}.json"
+      n += 1
+    end
+    TrnlPlay::Disk.replace(path, to_json, flush: true).nil? ? path : nil
+  end
+
+  # nil when saved, or a message code; the file is then as it was.
+  pub def save : String?
+    s = to_save
+    s.nil? ? @problem : s.write
+  end
+
+  # What a save now would write; nil when this library is not to be written.
+  pub def to_save : Save?
+    @broken ? nil : Save.new(@path, to_json)
+  end
+
+  # Written into one buffer: this is done while music plays and the window is
+  # drawn, and made of a string for every song it left eight times its own
+  # size behind to be collected.
+  pub def to_json : String
+    made = String.build(@json_size) do |io|
+      io << %({\n  "lang":)
+      text(io, @lang)
+      io << %(,\n  "theme":)
+      text(io, @theme)
+      io << %(,\n  "volume":) << @volume
+      io << %(,\n  "repeat":) << @repeat
+      io << %(,\n  "autoplay":) << @autoplay
+      io << %(,\n  "normalize":) << @normalize
+      io << %(,\n  "crossfade":) << @crossfade
+      io << %(,\n  "island":) << @island
+      io << %(,\n  "current":) << @current
+      io << %(,\n  "position":) << @position.round(1)
+      io << %(,\n  "queue":)
+      list(io, @queue)
+      io << %(,\n  "liked":)
+      list(io, @liked)
+      io << %(,\n  "playlists":[)
+      @playlists.each_with_index do |p, i|
+        io << (i == 0 ? "\n    " : ",\n    ") << %({"name":)
+        text(io, p.name)
+        io << %(,"tracks":)
+        list(io, p.tracks, "    ")
+        io << "}"
+      end
+      io << (@playlists.empty? ? "]" : "\n  ]")
+      io << %(,\n  "history":)
+      list(io, @history)
+      io << %(,\n  "searches":[)
+      @searches.each_with_index do |q, i|
+        io << "," if i > 0
+        text(io, q)
+      end
+      io << %(],\n  "artist_art":{)
+      more = false
+      @artist_art.each do |k, v|
+        io << "," if more
+        more = true
+        text(io, k)
+        io << ":"
+        text(io, v)
+      end
+      io << %(},\n  "listening":{)
+      more = false
+      @listening.each do |k, v|
+        io << "," if more
+        more = true
+        io << %(") << k << %(":) << v
+      end
+      io << "}"
+      @others.each do |k, v|
+        io << ",\n  "
+        text(io, k)
+        io << ":" << v
+      end
+      io << "\n}\n"
+      nil
+    end
+    # Room for the next one, with some to grow in.
+    @json_size = made.bytesize + 4096
+    made
+  end
+
+  @json_size : Int32 = 4096
+
+  # What the file has under keys this version does not write, as JSON: another
+  # version's, written back as they came.
+  @others = {} of String => String
+
+  @broken = false
+end

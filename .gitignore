@@ -1,0 +1,12 @@
+*.exe
+*.app/
+TrnLPlay-mac.zip*
+*.pdb
+*.bmp
+*.webm
+*.old
+.DS_Store
+
+# Pixels jpeg_check writes beside its fixtures
+dev/fixtures/*.rgba
+!dev/fixtures/*.webm

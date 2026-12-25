@@ -1,0 +1,96 @@
+# Reads a song's artist and album pages the way Go to artist and Go to album
+# do: a search row carries both pages' ids; the artist's page has their name,
+# picture, popular songs, the list of all their songs and their albums; the
+# album's has its songs, each with the album's artist, name and cover.
+# Needs the network.
+
+module dev/page_check
+
+import trnl_play/search
+import trnl_play/music::{Track}
+import trnl_play/store
+
+def main : Int32
+  rows = TrnlPlay::Search.parse(TrnlPlay::Search.fetch("tarkan şımarık"))
+  return fail("no search results") if rows.empty?
+  t = rows[0]
+  puts "song: #{t.title} · artist #{t.artist_id} · album #{t.album_id}"
+  return fail("the song has no artist or album page") if t.artist_id.empty? || t.album_id.empty?
+
+  a = TrnlPlay::Search.parse_artist(TrnlPlay::Search.fetch_page(t.artist_id))
+  return fail("no artist page") unless a.found
+  puts "artist: #{a.name}, #{a.songs.size} popular songs, all in #{a.all_list}, #{a.releases.size} albums and singles"
+  a.releases.first(4).each { |r| puts "  #{r.title} · #{r.kind} · #{r.year}" }
+  return fail("the artist page has no songs") if a.songs.empty?
+  return fail("the artist page has no albums") if a.releases.empty?
+  return fail("the artist has no picture") if a.thumb.empty?
+
+  b = TrnlPlay::Search.parse_album(TrnlPlay::Search.fetch_page(t.album_id), t.album_id)
+  return fail("no album page") unless b.found
+  puts "album: #{b.name} · #{b.artist} (#{b.artist_id}) · #{b.year} · #{b.tracks.size} songs"
+  return fail("the album has no songs") if b.tracks.empty?
+  s = b.tracks[0]
+  return fail("an album song lacks its album or cover") if s.album != b.name || s.thumb.empty? || s.album_id != t.album_id
+  return fail("the album page names no artist page") if b.artist_id.empty?
+
+  all = TrnlPlay::Search.parse_list(TrnlPlay::Search.fetch_list(a.all_list))
+  puts "all songs: #{all.tracks.size} on the first page"
+  return fail("the artist's song list is empty") if all.tracks.empty?
+  f = all.tracks[0]
+  puts "  #{f.title} · #{f.album} (#{f.album_id})"
+  return fail("a song of the artist's list has no album page") if f.album_id.empty? || f.album.includes?("dinlenme")
+  # A song whose pages are not known: its own menu on YouTube
+  # Music gives them, the same as the search row's.
+  pages = TrnlPlay::Search.parse_song_pages(TrnlPlay::Search.fetch_song(t.id), t.id)
+  return fail("no pages for #{t.id}") if pages.nil?
+  puts "song pages: #{pages[0]} · #{pages[1]}"
+  return fail("the song's pages differ from its search row's") if pages != {t.artist_id, t.album_id}
+  video = TrnlPlay::Search.parse_song_pages(TrnlPlay::Search.fetch_song("dQw4w9WgXcQ"), "dQw4w9WgXcQ")
+  puts "video pages: #{video.inspect}"
+  return fail("a video should have an artist and no album") if video.nil? || video[0].empty? || !video[1].empty?
+  old = [Track.new(t.id, t.title, t.artist, t.album, t.duration, t.thumb)]
+  TrnlPlay::Store.fill_pages(old, t.id, pages[0], pages[1])
+  return fail("the pages were not filled in") if old[0].artist_id != t.artist_id || old[0].album_id != t.album_id
+  # The other kinds of search results, each a page to open.
+  {"artists" => "artist", "albums" => "album", "playlists" => "playlist"}.each do |kind, want|
+    cards, token = TrnlPlay::Search.parse_cards(TrnlPlay::Search.fetch("tarkan", filter: TrnlPlay::Search.filter(kind)))
+    return fail("no #{kind}") if cards.empty?
+    puts "#{kind}: #{cards.size}#{token.empty? ? "" : ", more"}; #{cards[0].title} · #{cards[0].subtitle} · #{cards[0].id}"
+    return fail("a #{kind} card is a #{cards[0].kind}") unless cards.all? { |c| c.kind == want }
+  end
+
+  # The home page and its next shelves; a playlist of it opens as a list.
+  home = TrnlPlay::Search.parse_home(TrnlPlay::Search.fetch_home)
+  shelves = home.shelves.dup
+  token = home.token
+  2.times do
+    break if token.empty?
+    more = TrnlPlay::Search.parse_home(TrnlPlay::Search.fetch_home(token, home.visitor))
+    shelves.concat(more.shelves)
+    token = more.token
+  end
+  shelves.each { |sh| puts "  shelf #{sh.title}: #{sh.cards.size} (#{sh.cards.map(&.kind).uniq.join(", ")})" }
+  return fail("the home page has no next shelves") if shelves.size <= home.shelves.size
+  # Asked in English for the United States, the shelves are named in English.
+  us = TrnlPlay::Search.parse_home(TrnlPlay::Search.fetch_home("", "", "en", "US"))
+  puts "  in English: #{us.shelves.map(&.title).join(" | ")}"
+  return fail("the home page in English has no shelves") if us.shelves.empty?
+  tr_titles = home.shelves.map(&.title)
+  return fail("the home page in English is named as in Turkish") if us.shelves.all? { |sh| tr_titles.includes?(sh.title) }
+  songs = shelves.flat_map(&.cards).select { |c| c.kind == "song" }
+  return fail("the home page has no songs") if songs.empty?
+  pl = shelves.flat_map(&.cards).find { |c| c.kind == "playlist" }
+  return fail("the home page has no playlist") if pl.nil?
+  list = TrnlPlay::Search.parse_list(TrnlPlay::Search.fetch_list(pl.id))
+  puts "home playlist #{pl.title} (#{pl.id}): #{list.name}, #{list.tracks.size} songs"
+  return fail("a home playlist did not open") if !list.found || list.tracks.empty?
+  puts "page check ok"
+  0
+end
+
+def fail(why : String) : Int32
+  puts "page check FAIL: #{why}"
+  1
+end
+
+exit main

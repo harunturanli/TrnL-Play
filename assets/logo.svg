@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <linearGradient id="bg" x1="0.5" y1="0" x2="0.5" y2="1">
+      <stop offset="0" stop-color="#32353a"/>
+      <stop offset="0.5" stop-color="#1b1d20"/>
+      <stop offset="1" stop-color="#0f1012"/>
+    </linearGradient>
+    <linearGradient id="amber" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#ffc247"/>
+      <stop offset="0.5" stop-color="#f59e0b"/>
+      <stop offset="1" stop-color="#d97706"/>
+    </linearGradient>
+  </defs>
+  <rect width="1024" height="1024" rx="228" fill="url(#bg)"/>
+  <rect x="6" y="6" width="1012" height="1012" rx="222" fill="none" stroke="#ffffff" stroke-opacity="0.14" stroke-width="6"/>
+  <g fill="url(#amber)" stroke="none">
+    <!-- Top edge double stripe -->
+    <polygon points="274,174 842,462 804,492 252,212"/>
+    <polygon points="246,248 756,508 718,538 246,298"/>
+    <!-- Bottom edge double stripe -->
+    <polygon points="444,686 806,498 836,530 444,734"/>
+    <polygon points="444,772 862,554 832,592 444,798"/>
+    <!-- Left edge T + parallel stripes -->
+    <rect x="242" y="392" width="46" height="432" rx="18"/>
+    <polygon points="292,318 446,396 446,442 384,410 384,840 330,840 330,382 292,362"/>
+    <rect x="404" y="472" width="44" height="340" rx="10"/>
+  </g>
+</svg>

@@ -1,0 +1,268 @@
+# TrnL Play: a desktop music player written in iyi with kilim. Search calls YouTube
+# Music's InnerTube API on a worker thread (trnl_play/search.iyi); playback runs on
+# an engine thread that decodes Opus in iyi and plays it through WASAPI
+# or, on a Mac, Core Audio (trnl_play/engine.iyi), with tracks fetched on a third
+# (trnl_play/stream.iyi). Liked songs, history, the queue and the settings live in
+# trnl_play/store.iyi; the window speaks English or Turkish (trnl_play/lang.iyi).
+#
+#   iyi run trnl_play.iyi
+#   iyi build --release trnl_play.iyi -o TrnLPlay
+
+module trnl_play
+
+import github.com/tuntii/kilim
+import github.com/tuntii/kilim/kilim/event::{Key}
+import trnl_play/search
+import trnl_play/engine::{Player, run_engine, run_loader}
+import trnl_play/store::{Library, write_saves}
+import trnl_play/window_app::{console?}
+import trnl_play/backup::{run_backups}
+import trnl_play/covers::{Fetched}
+import trnl_play/island::{IslandWindow}
+{% if flag?(:darwin) %}
+import trnl_play/mac/app
+import trnl_play/mac/now_playing
+import trnl_play/mac/one_copy
+import trnl_play/mac/file_dialog
+{% else %}
+import trnl_play/identity::{take_app_id, show_icon, keep_shortcut}
+import trnl_play/one_copy
+import trnl_play/file_dialog
+import trnl_play/smtc::{SMTC_MSG, SMTC_SEEK, button_key}
+import trnl_play/media_keys::{decode, register, unregister}
+{% end %}
+import trnl_play/main_window::*
+import trnl_play/net::{Lines, next_order}
+import trnl_play/tidy::{Keeper, small_heap}
+import trnl_play/audio/priority::{sound_first}
+import trnl_play/selftest::{selftest, selftest_restore, soak}
+import trnl_play/shots::{shots, shots_library, shots_covers}
+
+# How long the engine gets to end when the window closes.
+ENGINE_END_MS = 2000
+
+def music_dir : String
+  if d = Program.env("TRNL_PLAY_MUSIC")
+    return d
+  end
+  home = Program.env("USERPROFILE") || Program.env("HOME") || "."
+  "#{home}/Music/TrnL Play"
+end
+
+def main : Int32
+  {% unless flag?(:darwin) %}
+    return TrnlPlay::FileDialog.pick if TrnlPlay::FileDialog.picking?
+  {% end %}
+  small_heap
+  restore_check = !Program.env("TRNL_PLAY_SELFTEST_RESTORE").nil?
+  selftest_bmp = Program.env("TRNL_PLAY_SELFTEST")
+  soak_minutes = (Program.env("TRNL_PLAY_SOAK") || "").to_i? || 0
+  shots_dir = Program.env("TRNL_PLAY_SHOTS")
+  if (selftest_bmp || restore_check || soak_minutes > 0 || shots_dir) && (Program.env("TRNL_PLAY_DATA").nil? || Program.env("TRNL_PLAY_MUSIC").nil?)
+    puts "the self-test needs TRNL_PLAY_DATA and TRNL_PLAY_MUSIC pointing at scratch places"
+    return 2
+  end
+  # A second copy would write its own library over this one's.
+  library_path = Library.default_path
+  {% if flag?(:darwin) %}
+    return 0 unless TrnlPlay::Mac::OneCopy.only?(library_path)
+  {% else %}
+    return 0 unless TrnlPlay::OneCopy.only?(library_path)
+    # Before the window: its media session and taskbar button carry the id.
+    take_app_id
+  {% end %}
+  library = shots_dir ? shots_library(library_path) : Library.load(library_path)
+  player = Player.new
+  queries = Channel(TrnlPlay::Search::Ask).new(16)
+  long_queries = Channel(TrnlPlay::Search::Ask).new(16)
+  app = App.new(player, queries, long_queries, library, music_dir, offline: !shots_dir.nil?)
+  # Few at a time, so covers scrolled past are not in front of those shown.
+  cover_asks = Channel(TrnlPlay::Covers::Ask).new(4)
+  covers = TrnlPlay::Covers::Covers.new(cover_asks)
+  app.art = covers
+  shots_covers(covers) if shots_dir
+  win = Kilim.window("TrnL Play", 1240, 780, app.root)
+  {% if flag?(:darwin) %}
+    TrnlPlay::Mac::App.open(win, library_path, -> { app.quit; nil }, ->(x : Float32, y : Float32, dx : Float32, notches : Bool) { app.swipe(x, y, dx, notches) })
+  {% else %}
+    TrnlPlay::OneCopy.mark(win, library_path)
+    show_icon(win)
+    shortcut = keep_shortcut
+    if Program.env("TRNL_PLAY_VERBOSE")
+      puts "start menu shortcut: #{shortcut}"
+      puts "a console of its own: #{console?}"
+    end
+  {% end %}
+  app.ui = win.ui
+  app.window = win
+  app.apply_theme
+  cmds = player.cmds
+  statuses = player.statuses
+  loads = player.loads
+  loaded = player.loaded
+  notes = player.notes
+  saves = app.saves
+  saved = app.saved
+  backups = app.backups
+  owner = {{ flag?(:darwin) ? "TrnlPlay::Mac::FileDialog".id : "TrnlPlay::FileDialog".id }}.owner(win)
+
+  results = win.inbox(TrnlPlay::Search::Answer) { |a| app.show_results(a); nil }
+  fetched = win.inbox(Fetched) { |f| covers.arrived(f); nil }
+  backed_up = win.inbox(TrnlPlay::Backup::Answer) do |a|
+    {% unless flag?(:darwin) %}
+      TrnlPlay::FileDialog.usable(owner)
+    {% end %}
+    app.backup_answer(a)
+    nil
+  end
+  tidy = Keeper.new(!Program.env("TRNL_PLAY_MEM").nil?)
+  win.every(250) do
+    {% if flag?(:darwin) %}
+      # Asked, as kilim passes on none of it: whether the window can be seen,
+      # the system's dark mode, the language the menu bar is to be in.
+      app.hidden = TrnlPlay::Mac::App.out_of_sight?(win)
+      app.system_theme_changed unless win.palette.dark == app.dark?
+      TrnlPlay::Mac::App.menu(app.tr)
+    {% end %}
+    app.tick
+    covers.pump
+    tidy.tick(app.root.frames)
+    nil
+  end
+  # TRNL_PLAY_FPS=1: once a second, the frames drawn and how long they took.
+  if Program.env("TRNL_PLAY_FPS")
+    win.every(1000) do
+      n, avg, most = win.ui.take_frame_stats
+      puts "fps: #{n} frames, #{avg.round(1)} ms each, #{most.round(1)} ms the longest"
+      nil
+    end
+  end
+  win.shortcut(Key::Space, primary: false) { app.toggle_pause; nil }
+  win.shortcut(Key::P) { app.toggle_pause; nil }
+  win.shortcut(Key::N) { app.following; nil }
+  win.shortcut(Key::B) { app.previous; nil }
+  win.shortcut(Key::L) { app.like_current; nil }
+  win.shortcut(Key::R) { app.cycle_repeat; nil }
+  win.shortcut(Key::F) { app.focus_search; nil }
+  win.shortcut(Key::Enter, primary: true) { app.play_selected; nil }
+  win.shortcut(Key::Up) { app.nudge_volume(5); nil }
+  win.shortcut(Key::Down) { app.nudge_volume(-5); nil }
+  # Cmd+M minimises on a Mac.
+  win.shortcut(Key::M, shift: {{ flag?(:darwin) }}) { app.toggle_mute; nil }
+  {% if flag?(:darwin) %}
+    # Now Playing: the song, and its buttons and the media keys.
+    presses = win.inbox(TrnlPlay::Mac::NowPlaying::Press) do |p|
+      p.seek >= 0 ? app.panel_seek(p.seek) : app.media_key(p.key)
+      nil
+    end
+    app.panel = TrnlPlay::Mac::NowPlaying::Panel.open(presses)
+  {% else %}
+    # Windows' media panel: the song, and buttons that come as SMTC_MSG.
+    app.panel = TrnlPlay::Smtc::Panel.open(win)
+  {% end %}
+  # Media keys, also while another window has the focus; on a Mac they come
+  # through Now Playing.
+  media_keys = {{ flag?(:darwin) ? 0 : "register(win)".id }}
+  # The pill at the top of the screen, a second window; drawn from this loop.
+  island = IslandWindow.new(win)
+  island.art = covers
+  island.view.on_act = ->(name : String, at : Float64) { app.island_act(name, at); nil }
+  app.island = island
+  {% unless flag?(:darwin) %}
+    win.hook = ->(msg : UInt32, wp : UInt64, lp : Int64) do
+      # WM_SETTINGCHANGE: the system's dark mode may have changed.
+      app.system_theme_changed if msg == 0x001A_u32
+      # WM_SIZE: 1 is minimised, 0 and 2 are on the screen.
+      app.hidden = wp == 1_u64 if msg == 0x0005_u32 && wp <= 2_u64
+      app.panel_seek(wp.to_i32) if msg == SMTC_SEEK
+      k = msg == SMTC_MSG ? button_key(wp) : decode(msg, wp, lp)
+      app.media_key(k) unless k.none?
+      msg == SMTC_MSG || msg == SMTC_SEEK || !k.none?
+    end
+  {% end %}
+
+  # The engine has a thread of its own, not one of those the tasks below share:
+  # the device needs feeding every 50 ms, whatever those are doing.
+  engine_gone = Channel(Bool).new(1)
+  IyiThread.start do
+    sound_first
+    run_engine(cmds, statuses, loads, loaded, notes)
+    engine_gone.send(true)
+    nil
+  end
+  code = 0
+  group do |g|
+    g.spawn(unit: :new) { run_loader(loads, loaded); nil }
+    # Searches and pages run here, one at a time, so a slow answer never
+    # blocks the window; playlists and artists' lists of songs, read page
+    # after page, in a worker of their own, so nothing waits behind them.
+    [queries, long_queries].each do |asks|
+      g.spawn(unit: :new) do
+        lines = Lines.new
+        loop do
+          case q = next_order(asks, lines)
+          in TrnlPlay::Search::Ask then results.send(TrnlPlay::Search.answer(q, lines))
+          in ChannelClosed     then break
+          in Cancelled         then break
+          end
+        end
+        nil
+      end
+    end
+    g.spawn(unit: :new) { write_saves(saves, saved); nil }
+    g.spawn(unit: :new) { run_backups(backups, owner, backed_up); nil }
+    # Four fetchers, so a page of covers comes in about together. One of them
+    # first brings the covers on disk down to their limit.
+    cover_dir = TrnlPlay::Covers.cache_dir
+    4.times do |n|
+      g.spawn(unit: :new) do
+        lines = Lines.new
+        TrnlPlay::Covers.prune(cover_dir) if n == 0
+        loop do
+          case ask = next_order(cover_asks, lines)
+          in TrnlPlay::Covers::Ask then fetched.send(TrnlPlay::Covers.load(ask, cover_dir, lines))
+          in ChannelClosed     then break
+          in Cancelled         then break
+          end
+        end
+        nil
+      end
+    end
+    app.restore
+    if sd = shots_dir
+      code = shots(win, app, island, sd)
+    elsif restore_check
+      code = selftest_restore(win, app, player)
+    elsif soak_minutes > 0
+      code = soak(win, app, soak_minutes)
+    elsif bmp = selftest_bmp
+      code = selftest(win, app, player, bmp, media_keys)
+    else
+      win.run
+    end
+    {% unless flag?(:darwin) %}
+      unregister(win)
+    {% end %}
+    island.close
+    app.quit
+    queries.close
+    long_queries.close
+    cover_asks.close
+    saves.close
+    backups.close
+    player.quit
+    # Stuck in the audio driver it is not waited for.
+    select
+    when engine_gone.receive
+      nil
+    when timeout(ENGINE_END_MS)
+      nil
+    end
+    # Leaving the group early cancels what is still running: a song the loader
+    # is in the middle of should not hold the window open.
+    return code
+  end
+  code
+end
+
+exit main

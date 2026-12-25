@@ -1,0 +1,3290 @@
+# The window: its widgets, the views (Home, search, artist and album pages,
+# playlists, lyrics, settings), the queue and the player bar, and what the
+# buttons, keys and right-click menus do. Answers from the workers and the
+# engine come in through show_results and tick.
+
+module trnl_play/main_window
+
+import github.com/tuntii/kilim
+import github.com/tuntii/kilim/kilim/widget::{Widget, Context, DragData}
+import github.com/tuntii/kilim/kilim/geom::{Rect}
+import github.com/tuntii/kilim/kilim/box::{Axis}
+import github.com/tuntii/kilim/kilim/list_view::{ListRow}
+import github.com/tuntii/kilim/kilim/dropdown::{Dropdown}
+import github.com/tuntii/kilim/kilim/scroll::{Scroll}
+import github.com/tuntii/kilim/kilim/canvas::{Font, Color}
+import std/time::{Time}
+import std/math::{Math}
+import std/file::{File}
+import std/process::{Process, ChildProcess}
+import std/indexable
+import trnl_play/music::{Track, clock, shuffled, moved_index, clean_name}
+import trnl_play/disk::{system_path}
+import trnl_play/backup
+import trnl_play/wanted::{Wanted}
+import trnl_play/search
+import trnl_play/home
+import trnl_play/lyrics
+import trnl_play/engine::{Player, Status}
+import trnl_play/store::{Library, Playlist, Save}
+import trnl_play/lang::{I18n, LANGS, LANG_NAMES}
+import trnl_play/ui::*
+import trnl_play/style::{GECE_DARK, GECE_LIGHT}
+import trnl_play/sidebar::{Brand, ListeningCard, CardTexts, StatusRow}
+import trnl_play/listening::{local_hour}
+import trnl_play/shelf::{ShelfView, Shelf, ShelfCard}
+{% if flag?(:darwin) %}
+import trnl_play/mac/app::{region}
+{% else %}
+import trnl_play/identity::{region}
+{% end %}
+import trnl_play/version::{VERSION}
+import trnl_play/covers::{panel_url}
+{% if flag?(:darwin) %}
+import trnl_play/mac/now_playing::{Panel, PLAYING, PAUSED, STOPPED}
+{% else %}
+import trnl_play/smtc::{Panel, PLAYING, PAUSED, STOPPED}
+{% end %}
+import trnl_play/stream::{unreachable?}
+import trnl_play/island::{IslandWindow, ISLAND_MODES, ISLAND_OFF, ISLAND_ALWAYS, lyric_at}
+import trnl_play/media_keys::{MediaKey}
+
+# How often the playing position is written to the library while playing.
+SAVE_EVERY_MS = 5000
+# How long autoplay waits to ask for a radio again.
+RADIO_AGAIN_MS = 15_000
+
+pub enum View
+  Search
+  Liked
+  History
+  Playlist
+  Lyrics
+  Settings
+  # An artist's page and an album's, from Go to artist and Go to album.
+  Artist
+  Album
+  # YouTube Music's home page, and a playlist of theirs opened from it or a
+  # search, not kept in the library.
+  Home
+  List
+end
+
+# The theme choices, in the order of their buttons.
+THEMES = ["system", "light", "dark"]
+# The crossfades Settings offers, in seconds.
+pub FADES = [0, 2, 4, 6, 8, 12]
+
+# The engine silent this long (milliseconds) is stuck.
+STUCK_MS = 3000
+
+HOME_PAGE = "https://github.com/harunturanli/TrnL-Play"
+
+# The shortcuts Settings lists: the keys, and the text of what they do.
+@[SafeReach("set before the first parallel task starts, then only read")]
+KEYS = [
+  {"Space", "keys.play"},
+  {"Ctrl+P", "keys.play"},
+  {"Ctrl+N", "keys.next"},
+  {"Ctrl+B", "keys.previous"},
+  {"Ctrl+L", "keys.like"},
+  {"Ctrl+R", "keys.repeat"},
+  {"Ctrl+F", "keys.search"},
+  {"Ctrl+Enter", "keys.play_selected"},
+  {"Ctrl+↑ / Ctrl+↓", "keys.volume"},
+  {"Ctrl+M", "keys.mute"},
+  {"⏯ ⏭ ⏮", "keys.media"},
+]
+
+pub class App
+  getter root : Root
+  getter last_status : Status
+  # The radio being added to the queue: its song, the token of its next page,
+  # whether a page is on its way, and its number, so a page of one since
+  # stopped can be told. Started by the user rather than by autoplay: started.
+  getter radio_seed : String = ""
+  @radio_token : String = ""
+  @radio_loading : Bool = false
+  @radio_gen : Int32 = 0
+  @radio_started : Bool = false
+  # Pages in a row that brought no new song; three end the radio.
+  @radio_dry : Int32 = 0
+  # Media keys handled so far; the self-test counts them.
+  getter media_seen : Int32 = 0
+  # The system's media panel; nil until the window has one.
+  property panel : Panel? = nil
+  property ui : Context? = nil
+  # The window, for its palette and the system's dark mode.
+  property window : Kilim::Window::Window? = nil
+  # The library on its way to the disk, and how that went: trnl_play.iyi runs the
+  # task between the two (write_saves).
+  getter saves : Channel(Save) = Channel(Save).new(1)
+  getter saved : Channel(String) = Channel(String).new(1)
+  @writing = false
+  # The system's file dialogs asked for: trnl_play.iyi runs the task that shows them
+  # (run_backups), and brings what came of them to backup_answer.
+  getter backups : Channel(TrnlPlay::Backup::Ask) = Channel(TrnlPlay::Backup::Ask).new(1)
+  @theme_box : Kilim::Dropdown::Dropdown
+  getter fade_box : Kilim::Dropdown::Dropdown
+  getter island_box : Kilim::Dropdown::Dropdown
+  # The pill at the top of the screen; see trnl_play/island.
+  property island : IslandWindow? = nil
+
+  # Where covers come from; the lists and squares draw them once they arrive.
+  getter art : TrnlPlay::Covers::Covers? = nil
+
+  def art=(c : TrnlPlay::Covers::Covers) : Nil
+    @art = c
+    @root.art = c
+    @main_list.art = c
+    @shelf_view.art = c
+    @queue_list.art = c
+    @head_cover.art = c
+    @now_cover.art = c
+    @q_cover.art = c
+    @pl_btns.each { |b| b.art = c }
+    c.on_arrive = -> { covers_arrived; nil }
+  end
+  # The screenshots (trnl_play/shots): the engine's status is not shown over the
+  # one staged.
+  getter staged : Bool = false
+  # Read by the self-test.
+  getter results : Array(Track) = [] of Track
+  getter queue : Array(Track) = [] of Track
+  getter current : Int32 = -1
+  getter searching : Bool = false
+  # Search results come a page at a time: the next page's token ("" when
+  # there is none), whether it is being fetched, and which search this is.
+  getter more_token : String = ""
+  getter loading_more : Bool = false
+  @gen : Int32 = 0
+  # A playlist being imported from a link: its id ("" when none), the name
+  # its first page gave and the songs so far.
+  getter importing : String = ""
+  @import_name : String = ""
+  @import_tracks : Array(Track) = [] of Track
+  # The artist's or album's page shown (its "UC…" or "MPREb_…"), what came of
+  # it, and the list of all the artist's songs while it is being read.
+  getter page_id : String = ""
+  @page_list : String = ""
+  getter page_loading : Bool = false
+  getter page_tracks : Array(Track) = [] of Track
+  getter page_name : String = ""
+  @page_artist : String = ""
+  @page_artist_id : String = ""
+  @page_year : String = ""
+  @page_thumb : String = ""
+  getter releases : Array(TrnlPlay::Search::Release) = [] of TrnlPlay::Search::Release
+  # What a search is for (TrnlPlay::Search::KINDS), and its results when that
+  # is not songs: artists, albums or playlists to open.
+  getter search_kind : String = "songs"
+  @kind_btns : Array(Btn) = [] of Btn
+  getter cards : Array(TrnlPlay::Search::Card) = [] of TrnlPlay::Search::Card
+  # The home page's shelves as they come, the token and visitor id for the
+  # next ones, how many pages came, and what went wrong.
+  getter home_shelves : Array(TrnlPlay::Search::Shelf) = [] of TrnlPlay::Search::Shelf
+  @home_token : String = ""
+  @home_visitor : String = ""
+  getter home_loading : Bool = false
+  @home_error : String = ""
+  @home_pages : Int32 = 0
+  # The home page is the user's own, made from their library; the mixes
+  # for it still to come, each the song it is made from and its name, and
+  # where the next one goes.
+  getter home_own : Bool = false
+  @mixes : Hash(String, String) = {} of String => String
+  @mix_at : Int32 = 0
+  # The engine's last note, for the self-test.
+  getter last_note : String = ""
+  # Artists whose picture was asked for while TrnL Play runs, and those whose
+  # answer is still to come.
+  @art_asked = {} of String => Bool
+  @art_waiting = {} of String => Bool
+  # Whether the window said the engine is stuck.
+  getter stuck_said : Bool = false
+  getter page_error : String = ""
+  # Whether autoplay's last radio could not be had, and when it asks again.
+  @radio_failed : Bool = false
+  @radio_at : Time::Span = Time.monotonic
+  # The rows of the list on the home page or a search for cards: a shelf's
+  # name, or a card.
+  getter entries : Array(TrnlPlay::Search::Card | String) = [] of TrnlPlay::Search::Card | String
+  # The country YouTube Music answers for: Windows'.
+  @gl : String = region
+  # The song whose pages are asked for, and which of them to show.
+  @looking : Track? = nil
+  @looking_view : View = View::Artist
+  getter view : View = View::Search
+  getter lyrics_view : LyricsView = LyricsView.new
+  # Lyrics fetched this run, by song id, and the songs that have none.
+  @lyrics_cache = {} of String => TrnlPlay::Lyrics::Lyrics
+  @lyrics_none = [] of String
+  # The song whose lyrics were asked for and not answered yet, and the one
+  # whose lyrics the view holds.
+  @lyrics_asked = ""
+  @lyrics_shown = ""
+  # Where the view was before Lyrics, to go back to it.
+  @before_lyrics : View = View::Search
+  @before_pl = -1
+  # When the last status came, to move the lyrics on between statuses.
+  @status_at = Time.monotonic
+  # The playlist in view, when view is Playlist.
+  getter pl : Int32 = -1
+  # The name dialog on screen, if any (the self-test types into it).
+  getter dialog : NameDialog? = nil
+  # The question about a backup, while it is on screen.
+  getter choice : ChoiceDialog? = nil
+  # Earlier searches shown under the search box, while they are.
+  getter suggestions : Menu? = nil
+  getter last_query : String
+  getter pl_btns : Array(DropBtn)
+  # The volume to go back to while muted; -1 when not muted.
+  @muted_at = -1
+  # When the line under the list last said something.
+  @said_at : Time::Span? = nil
+  getter lib : Library
+  getter tr : I18n
+  getter main_list : TrackList
+  getter main_scroll : Scroll
+  getter queue_list : TrackList
+  getter info : Text
+  getter now_title : Text
+  getter pos_text : Text
+  getter search_btn : Btn
+
+  def initialize(@player : Player, @queries : Channel(TrnlPlay::Search::Ask), @long_queries : Channel(TrnlPlay::Search::Ask),
+                 @lib : Library, @music_dir : String, @offline : Bool = false)
+    @tr = I18n.new(@lib.lang)
+    @last_query = ""
+    @shown_error = ""
+    # The window has said that YouTube cannot be reached, not yet that it can.
+    @away_said = false
+    @last_played = ""
+    @dirty = false
+    # The last save was refused.
+    @unsaved = false
+    @last_save = Time.monotonic
+    @last_status = Status.new(true, volume: @lib.volume.to_f64)
+
+    # --- sidebar ---
+    @brand = Brand.new("TrnL Play")
+    @listen_card = ListeningCard.new
+    @nav_home = Btn.new("", Look::Nav, -> { show(View::Home) }, icon: "home")
+    @nav_search = Btn.new("", Look::Nav, -> { show(View::Search) }, icon: "search")
+    # A song dropped on Liked songs is liked.
+    @nav_liked = DropBtn.new("", Look::Nav, -> { show(View::Liked) }, icon: "heart")
+    @nav_liked.drop_kind = "song"
+    @nav_liked.on_drop = ->(d : DragData) { like_dragged(d); nil }
+    @nav_history = Btn.new("", Look::Nav, -> { show(View::History) }, icon: "history")
+    @nav_settings = Btn.new("", Look::Icon, -> { show(View::Settings) }, icon: "sliders")
+    # Settings: a row each, its name and a line on it at the left, the
+    # control at the right, as wide as the others.
+    @norm_label = Text.new("", Ink::Fg, Kilim.fill)
+    @norm_desc = Text.new("", Ink::Muted, Kilim.fill)
+    @norm_btn = Btn.new("", Look::Normal, -> { toggle_normalize }, Kilim.fixed(CONTROL_W))
+    @norm_btn.set_active(@lib.normalize)
+    @fade_label = Text.new("", Ink::Fg, Kilim.fill)
+    @fade_desc = Text.new("", Ink::Muted, Kilim.fill)
+    fade_names = FADES.map { |n| n == 0 ? @tr.t("fade.off") : @tr.t("fade.secs", n.to_s) }
+    @fade_box = Kilim.dropdown(fade_names, selected: FADES.index(@lib.crossfade) || 0, on_change: ->(i : Int32) { set_fade(FADES[i]) })
+    @fade_holder = Kilim.column([@fade_box] of Widget, sizing: Kilim.fixed(CONTROL_W))
+    @island_label = Text.new("", Ink::Fg, Kilim.fill)
+    @island_desc = Text.new("", Ink::Muted, Kilim.fill)
+    island_names = ISLAND_MODES.map { |m| @tr.t(island_key(m)) }
+    @island_box = Kilim.dropdown(island_names, selected: ISLAND_MODES.index(@lib.island) || 0, on_change: ->(i : Int32) { set_island(ISLAND_MODES[i]) })
+    @island_holder = Kilim.column([@island_box] of Widget, sizing: Kilim.fixed(CONTROL_W))
+    @lib_file_label = Text.new("", Ink::Fg, Kilim.fill)
+    @lib_file_desc = Text.new("", Ink::Muted, Kilim.fill)
+    @lib_file_btn = Btn.new("", Look::Normal, -> { open_path(File.dirname(@lib.file_path)) }, Kilim.fixed(CONTROL_W))
+    @backup_label = Text.new("", Ink::Fg, Kilim.fill)
+    @backup_desc = Text.new("", Ink::Muted, Kilim.fill)
+    @backup_btn = Btn.new("", Look::Normal, -> { back_up }, Kilim.fixed(CONTROL_W))
+    @restore_label = Text.new("", Ink::Fg, Kilim.fill)
+    @restore_desc = Text.new("", Ink::Muted, Kilim.fill)
+    @restore_btn = Btn.new("", Look::Normal, -> { choose_backup }, Kilim.fixed(CONTROL_W))
+    @set_playback = Text.new("", Ink::Fg)
+    @set_playback.font = Font.new(SECTION_SIZE, true)
+    @set_look = Text.new("", Ink::Fg)
+    @set_look.font = Font.new(SECTION_SIZE, true)
+    @set_files = Text.new("", Ink::Fg)
+    @set_files.font = Font.new(SECTION_SIZE, true)
+    @set_keys = Text.new("", Ink::Fg)
+    @set_keys.font = Font.new(SECTION_SIZE, true)
+    @set_about = Text.new("", Ink::Fg)
+    @set_about.font = Font.new(SECTION_SIZE, true)
+    @key_rows = Kilim.column([] of Widget, spacing: 6_f32)
+    @about_text = Text.new("", Ink::Fg, Kilim.fill)
+    @about_desc = Text.new("", Ink::Muted, Kilim.fill)
+    @about_btn = Btn.new("", Look::Normal, -> { open_path(HOME_PAGE) }, Kilim.fixed(CONTROL_W))
+    @theme_desc = Text.new("", Ink::Muted, Kilim.fill)
+    @lang_desc = Text.new("", Ink::Muted, Kilim.fill)
+    @pl_label = Text.new("", Ink::Muted, Kilim.fill)
+    @pl_label.add_class("caps")
+    @status_label = Text.new("", Ink::Muted)
+    @status_label.add_class("caps")
+    @net_row = StatusRow.new
+    @dev_row = StatusRow.new
+    @version_text = Text.new("TrnL Play #{VERSION}", Ink::Muted, Kilim.fill)
+    @pl_new = Btn.new("", Look::Icon, -> { new_playlist([] of Track) }, icon: "plus")
+    @pl_nav = Kilim.column([] of Widget, spacing: 2_f32)
+    @pl_btns = [] of DropBtn
+    @lang_label = Text.new("", Ink::Fg, Kilim.fill)
+    li = LANGS.index(@lib.lang) || 0
+    @lang_box = Kilim.dropdown(LANG_NAMES.dup, selected: li, on_change: ->(i : Int32) { set_lang(LANGS[i]) })
+    @theme_label = Text.new("", Ink::Fg, Kilim.fill)
+    # A dropdown's options are fixed, so a new one is made in each language.
+    theme_names = THEMES.map { |m| @tr.t("theme.#{m}") }
+    @theme_box = Kilim.dropdown(theme_names, selected: THEMES.index(@lib.theme) || 0, on_change: ->(i : Int32) { set_theme(THEMES[i]) })
+    @theme_holder = Kilim.column([@theme_box] of Widget, sizing: Kilim.fixed(CONTROL_W))
+    lang_holder = Kilim.column([@lang_box] of Widget, sizing: Kilim.fixed(CONTROL_W))
+    @settings = Kilim.column([
+      @set_playback,
+      setting(@norm_label, @norm_desc, @norm_btn),
+      setting(@fade_label, @fade_desc, @fade_holder),
+      gap(16), @set_look,
+      setting(@theme_label, @theme_desc, @theme_holder),
+      setting(@island_label, @island_desc, @island_holder),
+      setting(@lang_label, @lang_desc, lang_holder),
+      gap(16), @set_files,
+      setting(@lib_file_label, @lib_file_desc, @lib_file_btn),
+      setting(@backup_label, @backup_desc, @backup_btn),
+      setting(@restore_label, @restore_desc, @restore_btn),
+      gap(16), @set_keys,
+      @key_rows,
+      gap(16), @set_about,
+      setting(@about_text, @about_desc, @about_btn),
+    ] of Widget, padding: 6_f32, spacing: 10_f32)
+    @settings_scroll = Kilim.scroll(@settings)
+    # The sidebar: the logo, the week's listening, where to go, the
+    # playlists, how YouTube Music and the audio device stand, and Settings.
+    side_items = [
+      @brand, gap(6),
+      Kilim.column([@listen_card] of Widget, padding: 12_f32, classes: "card"), gap(6),
+      @nav_home, @nav_search, @nav_liked, @nav_history, gap(6),
+      Kilim.row([@pl_label, @pl_new] of Widget),
+      # Whole playlist rows only: a nav row is 34 high, 2 apart.
+      RowScroll.new(@pl_nav, 36_f32, 2_f32),
+      Rule.new, @status_label, @net_row, @dev_row, gap(4),
+      Kilim.row([@version_text, @nav_settings] of Widget),
+    ] of Widget
+    sidebar = Kilim.column(side_items, padding: 12_f32, spacing: 2_f32, sizing: Kilim.fixed(228_f32), classes: "panel")
+
+    # --- the middle: search, the list in view, what to do with a song ---
+    @search = SearchBox.new("", on_change: ->(s : String) { suggest(s) }, on_submit: ->(s : String) { search(s) })
+    @search.clearable = true
+    @search.on_click = -> { suggest(@search.text) }
+    @search.on_clear = -> { hide_suggestions }
+    @search.sizing = Kilim.fill
+    @search_btn = Btn.new("", Look::Primary, -> { search(@search.text) })
+    @heading = Text.new("", Ink::Fg)
+    @heading.font = Font.new(TITLE_SIZE, true)
+    @sub = Text.new("", Ink::Muted, Kilim.fill)
+    @head_cover = Cover.new(96_f32)
+    @head_col = Kilim.column([] of Widget, spacing: 4_f32, sizing: Kilim.fill)
+    @header = Kilim.row([] of Widget, spacing: 14_f32)
+    @shuffle_btn = Btn.new("", Look::Normal, -> { play_shuffled })
+    @copy_lyrics_btn = Btn.new("", Look::Normal, -> { copy_lyrics })
+    @albums_btn = Btn.new("", Look::Normal, -> { releases_menu(false) })
+    @singles_btn = Btn.new("", Look::Normal, -> { releases_menu(true) })
+    @to_artist_btn = Btn.new("", Look::Normal, -> { open_page(View::Artist, @page_artist_id, @page_artist) })
+    @refresh_home_btn = Btn.new("", Look::Normal, -> { load_home })
+    @save_list_btn = Btn.new("", Look::Normal, -> { save_list })
+    # Songs, artists, albums or playlists: what the search is for.
+    @kind_btns = TrnlPlay::Search::KINDS.map do |k|
+      b = Btn.new("", Look::Flat, -> { set_search_kind(k) })
+      b.set_active(k == "songs")
+      b
+    end
+    @kind_row = Kilim.row(@kind_btns.map(&.as(Widget)), spacing: 6_f32)
+    @kinds_holder = Kilim.column([] of Widget)
+    @info = Text.new("", Ink::Muted)
+    @main_list = TrackList.new
+    @main_list.on_select = ->(i : Int32) { update_actions; nil }
+    @main_list.on_activate = ->(i : Int32) { activate_main(i); nil }
+    @main_list.on_context = ->(i : Int32, x : Float32, y : Float32) { song_menu(x, y); nil }
+    # Songs drag from any list onto a playlist or Liked songs on the left;
+    # within a playlist, onto another place in it.
+    @main_list.drag_kind = "song"
+    @main_list.on_drop = ->(d : DragData, at : Int32) { dropped_main(d, at); nil }
+    @play_btn = Btn.new("", Look::Primary, -> { play_selected })
+    @queue_btn = Btn.new("", Look::Normal, -> { enqueue_selected })
+    # Icons, as in the player bar, so the row fits the main panel.
+    @like_btn = Btn.new("", Look::Normal, -> { like_selected }, icon: "heart")
+    @add_to_btn = Btn.new("", Look::Normal, -> { add_menu_for_selected }, icon: "plus")
+    @more_btn = Btn.new("", Look::Normal, -> { more_menu }, icon: "more")
+    @actions = Kilim.row([] of Widget, spacing: 8_f32)
+    @main_scroll = Kilim.scroll(@main_list)
+    # Home and card searches: shelves, whose selection main_list keeps.
+    @shelf_view = ShelfView.new(@main_list)
+    @shelf_view.on_select = ->(i : Int32) { update_actions; nil }
+    @shelf_view.on_activate = ->(i : Int32) { activate_main(i); nil }
+    @shelf_view.on_context = ->(i : Int32, x : Float32, y : Float32) { song_menu(x, y); nil }
+    @shelf_scroll = Kilim.scroll(@shelf_view)
+    @lyrics_view.on_seek = ->(ms : Int32) { lyrics_seek(ms); nil }
+    # The list, or in Lyrics the lyrics.
+    @body = Kilim.column([@main_scroll] of Widget, sizing: Kilim.fill)
+    # Its top fades from the playing song's colour (update_tone).
+    @main_panel = FadePanel.new(Axis::Column, [
+      Kilim.row([@search, @search_btn] of Widget, spacing: 8_f32),
+      @kinds_holder,
+      @header,
+      @body,
+      @actions,
+      @info,
+    ] of Widget, 16_f32, 12_f32, Kilim.fill)
+    @main_panel.add_class("panel")
+    main = @main_panel
+
+    # --- the queue ---
+    @queue_title = Text.new("", Ink::Fg)
+    @queue_count = Text.new("", Ink::Muted, Kilim.fill)
+    @queue_title.bold = true
+    @q_to_pl = Btn.new("", Look::Flat, -> { new_playlist(@queue.dup) })
+    @queue_list = TrackList.new
+    @queue_list.drag_kind = "queue"
+    @queue_list.drop_kind = "queue"
+    @queue_list.on_drop = ->(d : DragData, at : Int32) { dropped(d, at); nil }
+    @queue_list.on_activate = ->(i : Int32) { play_queued(i); nil }
+    @queue_list.on_context = ->(i : Int32, x : Float32, y : Float32) { queue_menu(i, x, y); nil }
+    @queue_list.on_select = ->(i : Int32) { update_queue_buttons; nil }
+    @autoplay_btn = Btn.new("", Look::Flat, -> { toggle_autoplay })
+    @autoplay_btn.set_active(@lib.autoplay)
+    @autoplay_hint = Text.new("", Ink::Muted, Kilim.fill)
+    @q_play = Btn.new("", Look::Normal, -> { play_queued_selected })
+    @q_remove = Btn.new("", Look::Normal, -> { remove_queued })
+    @q_shuffle = Btn.new("", Look::Normal, -> { shuffle_queue }, icon: "shuffle")
+    @q_clear = Btn.new("", Look::Flat, -> { clear_queue })
+    # The song playing, larger, over the queue.
+    @q_cover = Cover.new(64_f32)
+    @q_now_label = Text.new("", Ink::Muted)
+    @q_now_label.add_class("caps")
+    @q_now_title = Text.new("", Ink::Fg, Kilim.fill)
+    @q_now_title.bold = true
+    @q_now_detail = Text.new("", Ink::Muted, Kilim.fill)
+    @q_now_card = Kilim.column([Kilim.row([@q_cover,
+      Kilim.column([@q_now_label, @q_now_title, @q_now_detail] of Widget, spacing: 2_f32, sizing: Kilim.fill)] of Widget, spacing: 12_f32)] of Widget,
+      padding: 10_f32, classes: "card")
+    queue_items = [
+      Kilim.row([@queue_title, @queue_count, @q_to_pl] of Widget, spacing: 8_f32),
+      @q_now_card,
+      Kilim.scroll(@queue_list),
+      Kilim.row([@autoplay_btn, @autoplay_hint] of Widget, spacing: 6_f32),
+      Kilim.row([@q_play, @q_remove, @q_shuffle, @q_clear] of Widget, spacing: 6_f32),
+    ] of Widget
+    queue_panel = Kilim.column(queue_items, padding: 14_f32, spacing: 10_f32, sizing: Kilim.fixed(290_f32), classes: "panel")
+
+    # --- the player bar ---
+    @now_cover = Cover.new(56_f32)
+    @now_title = Text.new("", Ink::Fg, Kilim.fill)
+    @now_title.bold = true
+    @add_now = Btn.new("", Look::Icon, -> { add_menu_for_current }, icon: "plus")
+    @now_detail = Text.new("", Ink::Muted, Kilim.fill)
+    @like_now = Btn.new("", Look::Icon, -> { like_current }, icon: "heart")
+    @prev_btn = Btn.new("", Look::Icon, -> { previous }, icon: "prev")
+    @pp_btn = Btn.new("", Look::Play, -> { toggle_pause }, icon: "play")
+    @fwd_btn = Btn.new("", Look::Icon, -> { following }, icon: "next")
+    @repeat_btn = Btn.new("", Look::Icon, -> { cycle_repeat }, icon: "repeat")
+    @lyrics_btn = Btn.new("", Look::Icon, -> { toggle_lyrics }, icon: "lyrics")
+    @shuffle_now = Btn.new("", Look::Icon, -> { shuffle_queue }, icon: "shuffle")
+    @mute_btn = Btn.new("", Look::Icon, -> { toggle_mute }, icon: "volume")
+    @pos_text = Clock.new("0:00", Ink::Muted, Kilim.fixed(44_f32))
+    @seek = Bar.new(->(f : Float64) { seek_fraction(f); nil })
+    @seek.on_preview = ->(f : Float64) { preview_seek(f); nil }
+    @dur_text = Clock.new("0:00", Ink::Muted, Kilim.fixed(44_f32))
+    @vol = Bar.new(->(f : Float64) { set_volume(f); nil }, Kilim.fixed(112_f32))
+    @vol.step = 0.05
+    now_col = Kilim.column([@now_title, @now_detail] of Widget, spacing: 2_f32, sizing: Kilim.fill)
+    # Three parts: the song at the left, the transport over the position in
+    # the middle, the rest at the right. The two sides share the room left
+    # over, so the middle stays in the middle.
+    left = Kilim.row([@now_cover, gap(6), now_col, @like_now, @add_now] of Widget, spacing: 4_f32, sizing: Kilim.fill)
+    transport = Kilim.row([fill_gap, @shuffle_now, @prev_btn, @pp_btn, @fwd_btn, @repeat_btn, fill_gap] of Widget, spacing: 10_f32)
+    timeline = Kilim.row([@pos_text, @seek, @dur_text] of Widget, spacing: 6_f32)
+    middle = Kilim.column([transport, timeline] of Widget, spacing: 2_f32, sizing: Kilim.fill(1.5_f32))
+    right = Kilim.row([fill_gap, @lyrics_btn, @mute_btn, @vol] of Widget, spacing: 4_f32, sizing: Kilim.fill)
+    controls = Kilim.row([left, gap(16), middle, gap(16), right] of Widget, spacing: 0_f32)
+    bar_items = [controls] of Widget
+    player_bar = Kilim.column(bar_items, padding: 12_f32, spacing: 6_f32, classes: "panel")
+
+    body = Kilim.row([sidebar, main, queue_panel] of Widget, spacing: 8_f32, sizing: Kilim.fill)
+    @root = Root.new(Axis::Column, [body, player_bar] of Widget, 8_f32, 8_f32)
+
+    rebuild_playlists
+    apply_texts
+    @vol.value = @lib.volume / 100.0
+    show(View::Home)
+    refresh_queue
+    show_now(@last_status)
+    unless @lib.problem.empty?
+      say(@tr.message(@lib.problem), Ink::Error)
+    end
+  end
+
+  def gap(px : Int32) : Widget
+    Kilim.column([] of Widget, sizing: Kilim.fixed(px.to_f32))
+  end
+
+  # Room that takes what is left in its row or column.
+  def fill_gap : Widget
+    Kilim.column([] of Widget, sizing: Kilim.fill)
+  end
+
+  # --- theme ----------------------------------------------------------------
+
+  # Light, dark, or the one Windows is set to; kept in the library.
+  def set_theme(mode : String) : Nil
+    @lib.theme = mode
+    @dirty = true
+    @theme_box.selected = THEMES.index(mode) || 0
+    apply_theme
+    nil
+  end
+
+  def make_fade_box : Kilim::Dropdown::Dropdown
+    names = FADES.map { |n| n == 0 ? @tr.t("fade.off") : @tr.t("fade.secs", n.to_s) }
+    Kilim.dropdown(names, selected: FADES.index(@lib.crossfade) || 0, on_change: ->(i : Int32) { set_fade(FADES[i]) })
+  end
+
+  def island_key(mode : Int32) : String
+    mode == ISLAND_OFF ? "island.off" : (mode == ISLAND_ALWAYS ? "island.always" : "island.away")
+  end
+
+  def make_island_box : Kilim::Dropdown::Dropdown
+    names = ISLAND_MODES.map { |m| @tr.t(island_key(m)) }
+    Kilim.dropdown(names, selected: ISLAND_MODES.index(@lib.island) || 0, on_change: ->(i : Int32) { set_island(ISLAND_MODES[i]) })
+  end
+
+  # When the island shows; kept in the library.
+  def set_island(mode : Int32) : Nil
+    @lib.island = mode
+    @island_box.selected = ISLAND_MODES.index(mode) || 0
+    @dirty = true
+    show_island(@last_status)
+    nil
+  end
+
+  # The island follows the playing song.
+  def show_island(s : Status) : Nil
+    i = @island
+    return if i.nil?
+    t = current_track
+    if t.nil? || s.idle
+      i.update(@lib.island, "", "", "", "", "", false, false, 0.0, 0.0)
+      return
+    end
+    pos = s.position || 0.0
+    dur = s.duration || t.duration.to_f64
+    i.update(@lib.island, t.id, t.title, t.artist, tile_letter(t.title), t.thumb, !s.paused, @lib.liked?(t.id), pos, dur,
+      island_lyric(t, s))
+    nil
+  end
+
+  @island_asked = ""
+
+  def i_wanted? : Bool
+    (i = @island) ? i.wanted : false
+  end
+
+  # The line sung now, for the island. While the island is on, a song's
+  # lyrics are asked for once in the background.
+  def island_lyric(t : Track, s : Status) : String
+    return "" if @lib.island == ISLAND_OFF
+    if l = @lyrics_cache[t.id]?
+      return "" unless l.timed?
+      ms = (s.position || 0.0) * 1000
+      ms += (Time.monotonic - @status_at).total_milliseconds unless s.paused || s.buffering
+      return lyric_at(l.lines, ms.to_i)
+    end
+    unless !i_wanted? || @offline || @island_asked == t.id || @lyrics_asked == t.id || @lyrics_none.includes?(t.id)
+      @island_asked = t.id
+      @lyrics_asked = t.id
+      send_ask(ask("", "", 0, lyrics: t.id))
+    end
+    ""
+  end
+
+  # A button on the island.
+  def island_act(name : String, at : Float64) : Nil
+    case name
+    when "toggle"   then toggle_pause
+    when "next"     then following
+    when "previous" then previous
+    when "like"     then like_current
+    when "seek"     then seek_fraction(at)
+    when "open"
+      if i = @island
+        i.bring_main
+      end
+    end
+    show_island(@last_status)
+    nil
+  end
+
+  def set_fade(seconds : Int32) : Nil
+    @lib.crossfade = seconds
+    @fade_box.selected = FADES.index(seconds) || 0
+    @player.crossfade(seconds)
+    @dirty = true
+    nil
+  end
+
+  def make_theme_box : Kilim::Dropdown::Dropdown
+    names = THEMES.map { |m| @tr.t("theme.#{m}") }
+    Kilim.dropdown(names, selected: THEMES.index(@lib.theme) || 0, on_change: ->(i : Int32) { set_theme(THEMES[i]) })
+  end
+
+  def dark? : Bool
+    return true if @lib.theme == "dark"
+    return false if @lib.theme == "light"
+    if w = @window
+      return w.system_dark?
+    end
+    false
+  end
+
+  def apply_theme : Nil
+    if w = @window
+      w.palette = dark? ? GECE_DARK : GECE_LIGHT
+      w.stylesheet = @sheet
+    end
+    @tone_to = nil
+    update_tone
+    nil
+  end
+
+  @sheet : Kilim::Css::Stylesheet = TrnlPlay::Style.sheet
+
+  # Windows' settings changed (WM_SETTINGCHANGE): dark mode may have.
+  def system_theme_changed : Nil
+    apply_theme if @lib.theme == "system"
+    nil
+  end
+
+  # --- language -------------------------------------------------------------
+
+  def set_lang(l : String) : Nil
+    @tr.lang = l
+    @lib.lang = l
+    @lang_box.selected = LANGS.index(l) || 0
+    @dirty = true
+    apply_texts
+    # Home's shelves are named in the language they were made in.
+    @home_shelves = [] of TrnlPlay::Search::Shelf unless @home_loading
+    show(@view)
+    refresh_queue
+    show_now(@last_status)
+    nil
+  end
+
+  # Every fixed text in the window, in the current language.
+  def apply_texts : Nil
+    @nav_search.text = @tr.t("nav.search")
+    @nav_home.text = @tr.t("nav.home")
+    @refresh_home_btn.text = "↻  " + @tr.t("home.refresh")
+    @save_list_btn.text = "+  " + @tr.t("list.save")
+    @kind_btns.each_with_index { |b, i| b.text = @tr.t("kind.#{TrnlPlay::Search::KINDS[i]}") }
+    @nav_liked.text = @tr.t("nav.liked")
+    @nav_history.text = @tr.t("nav.history")
+    @norm_label.text = @tr.t("norm.label")
+    @norm_desc.text = @tr.t("norm.desc")
+    @fade_label.text = @tr.t("fade.label")
+    @fade_desc.text = @tr.t("fade.desc")
+    @island_label.text = @tr.t("island.label")
+    @island_desc.text = @tr.t("island.desc")
+    @norm_btn.text = norm_text
+    @set_playback.text = @tr.t("set.playback")
+    @set_look.text = @tr.t("set.look")
+    @set_files.text = @tr.t("set.files")
+    @set_keys.text = @tr.t("set.keys")
+    @set_about.text = @tr.t("set.about")
+    @theme_desc.text = @tr.t("theme.desc")
+    @lang_desc.text = @tr.t("lang.desc")
+    @lib_file_label.text = @tr.t("set.library")
+    @lib_file_desc.text = system_path(@lib.file_path)
+    @lib_file_btn.text = "📂  " + @tr.t("set.open")
+    @backup_label.text = @tr.t("set.backup")
+    @backup_desc.text = @tr.t("set.backup_desc")
+    @backup_btn.text = "💾  " + @tr.t("set.backup_btn")
+    @restore_label.text = @tr.t("set.restore")
+    @restore_desc.text = @tr.t("set.restore_desc")
+    @restore_btn.text = "↺  " + @tr.t("set.restore_btn")
+    @about_text.text = "TrnL Play #{VERSION}"
+    @about_desc.text = @tr.t("set.about_desc")
+    @about_btn.text = "↗  GitHub"
+    @key_rows.clear
+    KEYS.each { |k| @key_rows.add(key_row(k)) }
+    @pl_label.text = @tr.t("nav.playlists")
+    @status_label.text = @tr.t("side.status")
+    @listen_card.texts = CardTexts.new(@tr.t("side.listening"), @tr.t("side.idle"), @tr.t("side.week"), @tr.t("side.min"),
+      @tr.t("side.low"), @tr.t("side.high"), @tr.t("side.days"))
+    update_side
+    @shuffle_btn.text = "⤮  " + @tr.t("pl.shuffle")
+    @copy_lyrics_btn.text = "⧉  " + @tr.t("lyrics.copy")
+    @albums_btn.text = @tr.t("artist.albums") + "  ▾"
+    @singles_btn.text = @tr.t("artist.singles") + "  ▾"
+    @q_to_pl.text = @tr.t("queue.save_as")
+    @lang_label.text = @tr.t("lang.label")
+    @theme_label.text = @tr.t("theme.label")
+    @theme_holder.clear
+    @theme_box = make_theme_box
+    @theme_holder.add(@theme_box)
+    @fade_holder.clear
+    @fade_box = make_fade_box
+    @fade_holder.add(@fade_box)
+    @island_holder.clear
+    @island_box = make_island_box
+    @island_holder.add(@island_box)
+    @search.placeholder = @tr.t("search.placeholder")
+    @search_btn.text = @tr.t("search.button")
+    @queue_btn.text = @tr.t("act.queue")
+    @queue_title.text = @tr.t("queue.heading")
+    @q_now_label.text = @tr.t("queue.now")
+    @autoplay_btn.text = @tr.t("queue.autoplay")
+    @autoplay_hint.text = @tr.t("queue.autoplay_hint")
+    @queue_list.empty_text = @tr.t("queue.empty")
+    @q_play.text = @tr.t("queue.play")
+    @q_remove.text = @tr.t("queue.remove")
+    @q_clear.text = @tr.t("queue.clear")
+    # The lyrics' messages are in the old language: show them again.
+    @lyrics_shown = ""
+    load_lyrics if @view == View::Lyrics
+    @repeat_btn.icon = repeat_icon
+    @info.text = "" if @info.ink.muted?
+    nil
+  end
+
+  # A setting's row: its name and a line on it, then its control.
+  def setting(name : Widget, desc : Widget, control : Widget) : Widget
+    Kilim.row([Kilim.column([name, desc] of Widget, spacing: 2_f32, sizing: Kilim.fill), control] of Widget, spacing: 16_f32)
+  end
+
+  # A shortcut's keys, as this system writes them.
+  def key_names(keys : String) : String
+    {% if flag?(:darwin) %}
+      # Cmd+M minimises, as in every Mac app.
+      keys == "Ctrl+M" ? "⇧⌘M" : keys.gsub("Ctrl+", "⌘").gsub("Enter", "↩")
+    {% else %}
+      keys
+    {% end %}
+  end
+
+  # A shortcut's row: its keys, then what it does.
+  def key_row(k : Tuple(String, String)) : Widget
+    keys = Text.new(key_names(k[0]), Ink::Fg, Kilim.fixed(CONTROL_W))
+    keys.bold = true
+    Kilim.row([keys, Text.new(@tr.t(k[1]), Ink::Muted, Kilim.fill)] of Widget, spacing: 16_f32)
+  end
+
+  # For the self-test.
+  def actions_shown : Int32
+    @actions.children.size
+  end
+
+  def heading_text : String
+    @heading.text
+  end
+
+  # A folder or a web page, opened by the system.
+  def open_path(where : String) : Nil
+    target = where.starts_with?("http") ? where : system_path(where)
+    child = Process.spawn({{ flag?(:darwin) ? "open" : "explorer" }}, [target])
+    say(@tr.t("info.cannot_open", target), Ink::Error) unless child.is_a?(ChildProcess)
+    nil
+  end
+
+  # The repeat button's icon: one song, or the queue; what the mode is is
+  # said when it changes.
+  def repeat_icon : String
+    @lib.repeat == 2 ? "repeat-one" : "repeat"
+  end
+
+  def repeat_name : String
+    @tr.t(@lib.repeat == 2 ? "player.repeat_one" : (@lib.repeat == 1 ? "player.repeat_all" : "player.repeat_off"))
+  end
+
+  # Mute keeps the volume to go back to; the slider, or mute again, ends it.
+  def toggle_mute : Nil
+    if @muted_at >= 0
+      v = @muted_at
+      @muted_at = -1
+      @player.set_volume(v)
+      @vol.value = v / 100.0
+    else
+      @muted_at = @lib.volume
+      @player.set_volume(0)
+      @vol.value = 0.0
+    end
+    @mute_btn.icon = @muted_at >= 0 ? "mute" : "volume"
+    @mute_btn.set_active(@muted_at >= 0)
+    nil
+  end
+
+  def nudge_volume(by : Int32) : Nil
+    v = Math.min(100, Math.max(0, (@muted_at >= 0 ? 0 : @lib.volume) + by))
+    set_volume(v / 100.0)
+    @vol.value = v / 100.0
+    say(@tr.t("info.volume", v.to_s))
+    nil
+  end
+
+  # A line under the list: what just happened, or what went wrong. It goes
+  # after a while: 6 s, an error 12 s.
+  def say(text : String, ink : Ink = Ink::Muted) : Nil
+    @info.text = text
+    @info.ink = ink
+    @said_at = Time.monotonic
+    nil
+  end
+
+  def fade_message : Nil
+    at = @said_at
+    return if at.nil?
+    keep = @info.ink.muted? ? 6_000 : 12_000
+    return if (Time.monotonic - at).total_milliseconds < keep
+    @said_at = nil
+    @info.text = ""
+    @info.ink = Ink::Muted
+    nil
+  end
+
+  # --- views ----------------------------------------------------------------
+
+  def show(v : View) : Nil
+    @view = v
+    @pl = -1 unless v == View::Playlist
+    @nav_search.set_active(v == View::Search)
+    @nav_home.set_active(v == View::Home)
+    @kinds_holder.clear
+    @kinds_holder.add(@kind_row) if v == View::Search
+    load_home if v == View::Home && @home_shelves.empty? && !@home_loading
+    @nav_liked.set_active(v == View::Liked)
+    @nav_history.set_active(v == View::History)
+    @nav_settings.set_active(v == View::Settings)
+    @lyrics_btn.set_active(v == View::Lyrics)
+    @pl_btns.each_with_index { |b, i| b.set_active(v == View::Playlist && i == @pl) }
+    # Search has a plain line over its list; the collections a tile, their
+    # name and count, and Shuffle.
+    @head_col.clear
+    @header.clear
+    @body.clear
+    if v == View::Lyrics
+      @body.add(@lyrics_view)
+    elsif v == View::Settings
+      @body.add(@settings_scroll)
+    else
+      @body.add(cards_view? ? @shelf_scroll : @main_scroll)
+    end
+    if v == View::Search
+      @header.add(@heading)
+      @header.add(@sub)
+    else
+      @head_col.add(@heading)
+      @head_col.add(@sub)
+      @header.add(@head_cover)
+      @header.add(@head_col)
+      if v == View::Artist
+        @header.add(@albums_btn)
+        @header.add(@singles_btn)
+      elsif v == View::Album
+        @header.add(@to_artist_btn)
+        @header.add(@shuffle_btn)
+      elsif v == View::List
+        @header.add(@save_list_btn)
+        @header.add(@shuffle_btn)
+      elsif v == View::Home
+        @header.add(@refresh_home_btn)
+      elsif v == View::Lyrics
+        @header.add(@copy_lyrics_btn)
+      elsif v != View::Settings
+        @header.add(@shuffle_btn)
+      end
+    end
+    @main_list.drop_kind = v == View::Playlist ? "song" : nil
+    @actions.clear
+    unless v == View::Lyrics || v == View::Settings
+      @actions.add(@play_btn)
+      @actions.add(@queue_btn)
+      @actions.add(@like_btn)
+      @actions.add(@add_to_btn)
+      @actions.add(@more_btn)
+    end
+    refresh_main
+    @main_list.selected = view_tracks.empty? ? nil : 0
+    update_actions
+    if v == View::Lyrics
+      @lyrics_shown = ""
+      load_lyrics
+    end
+    nil
+  end
+
+  # --- lyrics ---------------------------------------------------------------
+
+  # The player bar's Lyrics button: the playing song's lyrics, or back.
+  def toggle_lyrics : Nil
+    if @view == View::Lyrics
+      back = @before_lyrics
+      if back == View::Playlist && @before_pl >= 0 && @before_pl < @lib.playlists.size
+        @pl = @before_pl
+      elsif back == View::Playlist
+        back = View::Search
+      end
+      show(back)
+    else
+      @before_lyrics = @view
+      @before_pl = @pl
+      show(View::Lyrics)
+    end
+    nil
+  end
+
+  # The line under the title in Lyrics: where they come from, and that a
+  # line can be clicked when they are synced.
+  def lyrics_line : String
+    parts = [@tr.t("lyrics.heading")]
+    if (t = current_track) && (l = @lyrics_cache[t.id]?)
+      parts << @tr.t("lyrics.source", l.source) unless l.source.empty?
+      parts << @tr.t("lyrics.synced") if l.timed?
+    end
+    parts.join("   ·   ")
+  end
+
+  # Shows the playing song's lyrics: kept ones, or asks the worker for them.
+  def load_lyrics : Nil
+    t = current_track
+    if t.nil?
+      @lyrics_shown = ""
+      @lyrics_view.set([] of TrnlPlay::Lyrics::Line, @tr.t("lyrics.nothing"))
+      refresh_main
+      return
+    end
+    return if @lyrics_shown == t.id
+    @lyrics_shown = t.id
+    if l = @lyrics_cache[t.id]?
+      @lyrics_view.set(l.lines, "")
+      lyrics_tick
+    elsif @lyrics_none.includes?(t.id)
+      @lyrics_view.set([] of TrnlPlay::Lyrics::Line, @tr.t("lyrics.none"))
+    else
+      @lyrics_view.set([] of TrnlPlay::Lyrics::Line, @tr.t("lyrics.loading"))
+      unless @lyrics_asked == t.id
+        @lyrics_asked = t.id
+        send_ask(ask("", "", 0, lyrics: t.id))
+      end
+    end
+    refresh_main
+    nil
+  end
+
+  # The worker's answer: kept, and shown when it is still the song playing.
+  # A failure is shown but not kept, so the next look asks again.
+  def lyrics_answer(a : TrnlPlay::Search::Answer) : Nil
+    @lyrics_asked = "" if @lyrics_asked == a.lyrics
+    body = a.body
+    playing = (t = current_track) && t.id == a.lyrics
+    if body.starts_with?(TrnlPlay::Search::ERROR_MARK)
+      if playing && @view == View::Lyrics
+        @lyrics_view.set([] of TrnlPlay::Lyrics::Line, @tr.message(body[1, body.size - 1]))
+        @lyrics_shown = ""
+      end
+      return
+    end
+    if l = TrnlPlay::Lyrics.parse(body)
+      @lyrics_cache.clear if @lyrics_cache.size >= 100
+      @lyrics_cache[a.lyrics] = l
+    else
+      @lyrics_none << a.lyrics unless @lyrics_none.includes?(a.lyrics)
+    end
+    if playing && @view == View::Lyrics
+      @lyrics_shown = ""
+      load_lyrics
+    end
+    nil
+  end
+
+  @lyrics_timer : Int32? = nil
+
+  # Has lyrics_tick run while there is a line to follow on show.
+  def lyrics_clock : Nil
+    w = @window
+    return if w.nil?
+    on = !@hidden && @view == View::Lyrics && @lyrics_view.timed?
+    if id = @lyrics_timer
+      unless on
+        w.cancel_timer(id)
+        @lyrics_timer = nil
+      end
+    elsif on
+      @lyrics_timer = w.every(100) { lyrics_tick; nil }
+    end
+    nil
+  end
+
+  # Every 100 ms: where the song is, moved on from the last status by the
+  # time since, so the sung line changes on time.
+  def lyrics_tick : Nil
+    return unless @view == View::Lyrics && @lyrics_view.timed?
+    s = @last_status
+    pos = s.position
+    return if pos.nil?
+    ms = pos * 1000
+    ms += (Time.monotonic - @status_at).total_milliseconds unless s.paused || s.buffering
+    @lyrics_view.position = ms.to_i
+    nil
+  end
+
+  # The lyrics shown, as plain text on the clipboard, one line each.
+  def copy_lyrics : Nil
+    lines = @lyrics_view.lines
+    return if lines.empty?
+    text = lines.map(&.text).join("\n")
+    ui = @ui
+    if ui && ui.clipboard.set(text)
+      say(@tr.t("info.lyrics_copied"))
+    else
+      say(@tr.t("info.copy_failed"), Ink::Error)
+    end
+    nil
+  end
+
+  # A swipe to the side at x, y, by *dx* points or, from a wheel, notches:
+  # the shelf there goes along. false when there is none.
+  def swipe(x : Float32, y : Float32, dx : Float32, notches : Bool) : Bool
+    return false unless cards_view? && @shelf_scroll.bounds.contains?(x, y)
+    return false if (u = @ui) && (u.modal || u.overlay)
+    @shelf_view.swipe(y, dx, notches)
+  end
+
+  # The media panel's bar, dragged to *ms*.
+  def panel_seek(ms : Int32) : Nil
+    @player.seek_to(ms)
+    nil
+  end
+
+  # A click on a synced line: the song plays from there.
+  def lyrics_seek(ms : Int32) : Nil
+    @player.seek_to(ms)
+    nil
+  end
+
+  # --- the main list --------------------------------------------------------
+
+  def view_tracks : Array(Track)
+    if @view == View::Liked
+      @lib.liked
+    elsif @view == View::History
+      @lib.history
+    elsif @view == View::Playlist
+      (p = current_playlist) ? p.tracks : [] of Track
+    elsif @view == View::Lyrics || @view == View::Settings
+      [] of Track
+    elsif @view == View::Artist || @view == View::Album || @view == View::List
+      @page_tracks
+    elsif @view == View::Home
+      tracks = [] of Track
+      @home_shelves.each { |sh| sh.cards.each { |c| (t = c.track) ? tracks << t : nil } }
+      tracks
+    elsif cards_view?
+      [] of Track
+    else
+      @results
+    end
+  end
+
+  # The list shows shelves and cards rather than songs alone.
+  def cards_view? : Bool
+    @view == View::Home || (@view == View::Search && @search_kind != "songs")
+  end
+
+  # The card in row *i* of a cards view; nil for a shelf's name.
+  def entry_card(i : Int32?) : TrnlPlay::Search::Card?
+    return nil if i.nil? || !cards_view?
+    e = @entries[i]?
+    e.is_a?(TrnlPlay::Search::Card) ? e : nil
+  end
+
+  def current_playlist : Playlist?
+    return nil unless @view == View::Playlist && @pl >= 0 && @pl < @lib.playlists.size
+    @lib.playlists[@pl]
+  end
+
+  def tiles(tracks : Array(Track)) : Array(Tuple(String, String))
+    tracks.map { |t| {tile_letter(t.title), t.thumb} }
+  end
+
+  # Covers that arrived are drawn by the next frame; nothing is laid out anew.
+  def covers_arrived : Nil
+    update_tone
+    @root.needs_frame = true
+    if i = @island
+      i.repaint
+    end
+  end
+
+  # "1 h 12 min", or "38 min".
+  def length_text(seconds : Int32) : String
+    m = (seconds + 30) // 60
+    m >= 60 ? @tr.t("pl.length_h", (m // 60).to_s, (m % 60).to_s) : @tr.t("pl.length_m", m.to_s)
+  end
+
+  def playing_id : String
+    @current >= 0 && @current < @queue.size ? @queue[@current].id : ""
+  end
+
+  def refresh_main : Nil
+    # A search changed between songs and cards: the list or the shelves.
+    unless @view == View::Lyrics || @view == View::Settings
+      want = cards_view? ? @shelf_scroll : @main_scroll
+      unless @body.children.includes?(want)
+        @body.clear
+        @body.add(want)
+      end
+    end
+    if cards_view?
+      refresh_cards
+      return
+    end
+    tracks = view_tracks
+    now = playing_id
+    sel = @main_list.selected
+    @main_list.rows = tracks.map_with_index do |t, i|
+      ListRow.new(t.title, t.byline, key: "#{i}:#{t.id}")
+    end
+    @main_list.tiles = tiles(tracks)
+    @main_list.marks = tracks.map do |t|
+      {t.id == now, @lib.liked?(t.id), t.duration > 0 ? clock(t.duration.to_f) : ""}
+    end
+    @main_list.selected = sel if sel && sel < tracks.size
+    @shuffle_btn.enabled = tracks.size > 1
+    if p = current_playlist
+      @heading.text = p.name
+      @sub.text = tracks.empty? ? @tr.t("pl.kind") : "#{@tr.t("pl.kind")}   ·   #{@tr.songs(tracks.size)}   ·   #{length_text(p.seconds)}"
+      @main_list.empty_text = @tr.t("pl.empty")
+      @play_btn.text = @tr.t("act.play_all")
+      # A playlist shows its first song's cover.
+      first = p.tracks.first?
+      @head_cover.set(tile_letter(p.name), first ? first.thumb : "")
+    elsif @view == View::Liked
+      @heading.text = @tr.t("liked.heading")
+      @sub.text = @tr.songs(tracks.size)
+      @main_list.empty_text = @tr.t("liked.empty")
+      @play_btn.text = @tr.t("act.play_all")
+      @head_cover.set("♥")
+    elsif @view == View::Settings
+      @heading.text = @tr.t("nav.settings")
+      @sub.text = "TrnL Play #{VERSION}"
+      @head_cover.set("⚙")
+    elsif @view == View::Lyrics
+      t = current_track
+      @heading.text = t ? t.title : @tr.t("lyrics.heading")
+      @sub.text = lyrics_line
+      @copy_lyrics_btn.enabled = !@lyrics_view.lines.empty?
+      if t
+        @head_cover.set(tile_letter(t.title), t.thumb)
+      else
+        @head_cover.set("♪")
+      end
+    elsif @view == View::Artist || @view == View::Album || @view == View::List
+      album = @view != View::Artist
+      @heading.text = @page_name.empty? ? @tr.t("page.loading") : @page_name
+      parts = [@tr.t(@view == View::List ? "pl.kind" : album ? "album.kind" : "artist.kind")]
+      parts << @page_artist if album && !@page_artist.empty?
+      parts << @page_year unless @page_year.empty?
+      parts << @tr.songs(tracks.size) unless tracks.empty?
+      secs = tracks.sum { |t| t.duration }
+      parts << length_text(secs) if album && secs > 0
+      parts << @tr.t("page.more") if !@page_list.empty? && !(@view == View::List && @page_tracks.empty?)
+      @sub.text = parts.join("   ·   ")
+      @main_list.empty_text = if @page_loading
+                                @tr.t("page.loading")
+                              elsif !@page_error.empty?
+                                @page_error
+                              else
+                                @tr.t("page.empty")
+                              end
+      @play_btn.text = @tr.t("act.play_all")
+      @head_cover.set(tile_letter(@page_name), @page_thumb)
+      @albums_btn.enabled = @releases.any? { |r| r.kind.empty? }
+      @singles_btn.enabled = @releases.any? { |r| !r.kind.empty? }
+      @to_artist_btn.text = "→  " + (@page_artist.empty? ? @tr.t("ctx.go_artist") : @page_artist)
+      @to_artist_btn.enabled = !@page_artist_id.empty?
+      @save_list_btn.enabled = !@page_tracks.empty? && @page_list.empty?
+    elsif @view == View::History
+      @heading.text = @tr.t("history.heading")
+      @sub.text = @tr.songs(tracks.size)
+      @main_list.empty_text = @tr.t("history.empty")
+      @play_btn.text = @tr.t("act.play_all")
+      @head_cover.set("↺")
+    else
+      @heading.text = @tr.t("search.heading")
+      @sub.text = if @searching
+                    @tr.t("search.busy", @last_query)
+                  elsif @last_query.empty?
+                    @tr.t("search.hint")
+                  elsif tracks.empty?
+                    @tr.t("search.none", @last_query)
+                  elsif @loading_more
+                    "#{@tr.t("search.count", tracks.size.to_s, @last_query)}   ·   #{@tr.t("search.more")}"
+                  else
+                    @tr.t("search.count", tracks.size.to_s, @last_query)
+                  end
+      @main_list.empty_text = @tr.t("search.empty")
+      @play_btn.text = @tr.t("act.play")
+    end
+    nil
+  end
+
+  # The home page or a search for artists, albums or playlists: shelf names
+  # over their cards. The list only keeps which one is selected; the shelves
+  # are what is drawn.
+  def refresh_cards : Nil
+    entries = [] of TrnlPlay::Search::Card | String
+    if @view == View::Home
+      @home_shelves.each do |sh|
+        entries << sh.title
+        sh.cards.each { |c| entries << c }
+      end
+    else
+      @cards.each { |c| entries << c }
+    end
+    @entries = entries
+    now = playing_id
+    sel = @main_list.selected
+    rows = [] of ListRow
+    song = 0
+    entries.each_with_index do |e, i|
+      if e.is_a?(String)
+        rows << ListRow.new(e, "", header: true, key: "h#{i}")
+      elsif t = e.track
+        rows << ListRow.new(t.title, t.byline, key: "#{song}:#{t.id}")
+        song += 1
+      else
+        rows << ListRow.new(e.title, e.subtitle.gsub(" • ", "  ·  "), key: "card:#{i}")
+      end
+    end
+    @main_list.rows = rows
+    @main_list.selected = sel if sel && sel < rows.size && !rows[sel].header
+    @shelf_view.shelves = shelves_of(entries, now)
+    @shuffle_btn.enabled = view_tracks.size > 1
+    @play_btn.text = @tr.t(@view == View::Home ? "act.play_all" : "act.open")
+    if @view == View::Home
+      @heading.text = @tr.t("nav.home")
+      @sub.text = if @home_loading && @home_shelves.empty?
+                    @tr.t("page.loading")
+                  elsif !@home_error.empty? && @home_shelves.empty?
+                    @home_error
+                  elsif @home_own
+                    @home_loading ? "#{@tr.t("home.own")}   ·   #{@tr.t("home.mixing")}" : @tr.t("home.own")
+                  else
+                    @tr.t("home.sub")
+                  end
+      @main_list.empty_text = @home_loading ? @tr.t("page.loading") : @home_error
+      @refresh_home_btn.enabled = !@home_loading
+      @head_cover.set("⌂")
+    else
+      @heading.text = @tr.t("search.heading")
+      @sub.text = if @searching
+                    @tr.t("search.busy", @last_query)
+                  elsif @last_query.empty?
+                    @tr.t("search.hint")
+                  elsif @cards.empty?
+                    @tr.t("search.none", @last_query)
+                  else
+                    @tr.t("search.found", @cards.size.to_s, @last_query)
+                  end
+      @main_list.empty_text = @tr.t("search.empty")
+    end
+    @shelf_view.empty_text = @main_list.empty_text
+    nil
+  end
+
+  # The entries as shelves: a title starts one (a search's cards have none).
+  def shelves_of(entries : Array(TrnlPlay::Search::Card | String), now : String) : Array(Shelf)
+    out_ = [] of Shelf
+    title = ""
+    cards = [] of ShelfCard
+    song = 0
+    entries.each_with_index do |e, i|
+      if e.is_a?(String)
+        out_ << Shelf.new(title, cards) unless cards.empty?
+        title = e
+        cards = [] of ShelfCard
+      elsif t = e.track
+        cards << ShelfCard.new(t.title, t.artist, tile_letter(t.title), t.thumb, i,
+          playing: t.id == now, drag: "#{song}:#{t.id}")
+        song += 1
+      else
+        sub = e.subtitle.gsub(" • ", " · ")
+        sub = @tr.t(e.kind == "artist" ? "artist.kind" : e.kind == "album" ? "album.kind" : "pl.kind") if sub.empty?
+        cards << ShelfCard.new(e.title, sub, tile_letter(e.title), e.thumb, i, round: e.kind == "artist")
+      end
+    end
+    out_ << Shelf.new(title, cards) unless cards.empty?
+    out_
+  end
+
+  # Opens what a card stands for; a song on it plays.
+  def open_card(c : TrnlPlay::Search::Card) : Nil
+    if t = c.track
+      play_now(t)
+      return
+    end
+    case c.kind
+    when "mine"   then show_playlist(c.id.to_i? || -1)
+    when "artist" then open_page(View::Artist, c.id, c.title)
+    when "album"  then open_page(View::Album, c.id, c.title, thumb: c.thumb)
+    else               open_page(View::List, c.id, c.title, thumb: c.thumb)
+    end
+    nil
+  end
+
+  # What the search is for; one typed already is asked again for this.
+  def set_search_kind(k : String) : Nil
+    return if k == @search_kind
+    @search_kind = k
+    @kind_btns.each_with_index { |b, i| b.set_active(TrnlPlay::Search::KINDS[i] == k) }
+    @cards = [] of TrnlPlay::Search::Card
+    @main_list.selected = nil
+    q = @last_query
+    @searching = false
+    if q.empty?
+      refresh_main
+    else
+      search(q)
+    end
+    update_actions
+    nil
+  end
+
+  # The artist's or playlist's songs are still being read, page by page.
+  def page_list_reading : Bool
+    !@page_list.empty?
+  end
+
+  def selected_track : Track?
+    if cards_view?
+      c = entry_card(@main_list.selected)
+      return c ? c.track : nil
+    end
+    i = @main_list.selected
+    tracks = view_tracks
+    return nil if i.nil? || i >= tracks.size
+    tracks[i]
+  end
+
+  def update_actions : Nil
+    @shelf_view.invalidate
+    t = selected_track
+    has = !t.nil?
+    @play_btn.enabled = if cards_view?
+                          @view == View::Home ? !view_tracks.empty? || !entry_card(@main_list.selected).nil? : !entry_card(@main_list.selected).nil?
+                        else
+                          @view == View::Search ? has : !view_tracks.empty?
+                        end
+    @queue_btn.enabled = has
+    @add_to_btn.enabled = has
+    @more_btn.enabled = has || @view == View::Playlist || (@view == View::History && !@lib.history.empty?)
+    @like_btn.enabled = has
+    liked = t ? @lib.liked?(t.id) : false
+    @like_btn.icon = liked ? "heart-fill" : "heart"
+    @like_btn.set_active(liked)
+    nil
+  end
+
+  # --- asking the workers ---------------------------------------------------
+
+  # An ask for a worker; none goes out for the screenshots (@offline). A
+  # playlist or an artist's list of songs is read page after page, up to 500
+  # songs: that goes to a worker of its own, so a search or a page opened
+  # meanwhile does not wait behind it.
+  def send_ask(a : TrnlPlay::Search::Ask, long : Bool = false) : Nil
+    return if @offline
+    (a.list.empty? && !long ? @queries : @long_queries).send(a)
+    nil
+  end
+
+  # An ask of the search worker, in the window's language and Windows'
+  # country.
+  def ask(query : String, token : String, gen : Int32, list : String = "", radio : String = "", lyrics : String = "",
+          page : String = "", song : String = "", kind : String = "", home : Bool = false, visitor : String = "",
+          mix : String = "") : TrnlPlay::Search::Ask
+    TrnlPlay::Search::Ask.new(query, token, gen, list, radio, lyrics, page, song, kind, home, visitor, mix,
+      hl: @lib.lang == "tr" ? "tr" : "en", gl: @gl)
+  end
+
+  # --- the home page ----------------------------------------------------------
+
+  # Makes the home page anew. With liked songs, a history or playlists it is
+  # the user's own (own_shelves), with mixes of what they played lately
+  # to come; otherwise, or with *everyone*, YouTube Music's home page for
+  # all, whose shelves come a page at a time.
+  def load_home(everyone : Bool = false) : Nil
+    return if @home_loading
+    @home_error = ""
+    @home_token = ""
+    @home_pages = 0
+    @mixes = {} of String => String
+    @home_own = !everyone && (!@lib.liked.empty? || !@lib.history.empty? || @lib.playlists.any? { |p| !p.tracks.empty? })
+    if @home_own
+      @home_shelves = TrnlPlay::Home.own_shelves(@lib, @tr, home_seed)
+      @mix_at = @home_shelves.empty? || @lib.history.empty? ? 0 : 1
+      TrnlPlay::Home.mix_seeds(@lib, home_seed).each do |t|
+        @mixes[t.id] = t.artist.split(", ")[0]
+        send_ask(ask("", "", @gen, mix: t.id))
+      end
+      @home_loading = !@mixes.empty? && !@offline
+      ask_artist_art
+    else
+      @home_loading = true
+      @home_shelves = [] of TrnlPlay::Search::Shelf
+      send_ask(ask("", "", @gen, home: true))
+    end
+    @main_list.selected = nil
+    if @view == View::Home
+      refresh_main
+      @main_list.selected = @entries.index { |e| e.is_a?(TrnlPlay::Search::Card) }
+      update_actions
+    end
+    nil
+  end
+
+  # The pictures of Home's artists that are not kept yet: each artist's page
+  # is asked for, once while TrnL Play runs (art_answer).
+  def ask_artist_art : Nil
+    @home_shelves.each do |sh|
+      sh.cards.each do |c|
+        next unless c.kind == "artist" && c.thumb.empty? && !@art_asked.has_key?(c.id)
+        @art_asked[c.id] = true
+        @art_waiting[c.id] = true
+        # Behind long reads, not before what the user opens.
+        send_ask(ask("", "", @gen, page: c.id), long: true)
+      end
+    end
+    nil
+  end
+
+  # An artist's page asked for its picture: kept, and put on Home's card.
+  def art_answer(a : TrnlPlay::Search::Answer) : Nil
+    return if a.body.starts_with?(TrnlPlay::Search::ERROR_MARK)
+    p = TrnlPlay::Search.parse_artist(a.body)
+    return unless p.found && !p.thumb.empty?
+    @dirty = true if @lib.set_artist_art(a.page, p.thumb)
+    changed = false
+    @home_shelves.each do |sh|
+      sh.cards.each_with_index do |c, i|
+        if c.kind == "artist" && c.id == a.page && c.thumb != p.thumb
+          sh.cards[i] = TrnlPlay::Search::Card.new(c.kind, c.id, c.title, c.subtitle, p.thumb, c.track)
+          changed = true
+        end
+      end
+    end
+    refresh_main if changed && @view == View::Home
+    nil
+  end
+
+  # A new pick of the user's own Home each time it is made (trnl_play/home).
+  def home_seed : Int32
+    (Time.monotonic.total_milliseconds.to_i64 % 2147483647_i64).to_i
+  end
+
+  def song_card(t : Track) : TrnlPlay::Search::Card
+    TrnlPlay::Home.song_card(t)
+  end
+
+  # A mix for the home page: the radio of a song, without it, as a shelf
+  # under what was played lately.
+  def mix_answer(a : TrnlPlay::Search::Answer) : Nil
+    name = @mixes.delete(a.mix)
+    return if name.nil?
+    @home_loading = !@mixes.empty?
+    unless a.body.starts_with?(TrnlPlay::Search::ERROR_MARK)
+      songs = TrnlPlay::Search.parse_radio(a.body).tracks.reject { |t| t.id == a.mix }
+      songs = songs[0, Math.min(songs.size, 15)]
+      unless songs.empty?
+        at = Math.min(@mix_at, @home_shelves.size)
+        @home_shelves.insert(at, TrnlPlay::Search::Shelf.new(@tr.t("home.mix", name), songs.map { |t| song_card(t) }))
+        @mix_at = at + 1
+      end
+    end
+    if @view == View::Home
+      refresh_main
+      update_actions
+    end
+    nil
+  end
+
+  # A page of the home page: its shelves are added; up to five pages.
+  def home_answer(a : TrnlPlay::Search::Answer) : Nil
+    unless a.mix.empty?
+      mix_answer(a)
+      return
+    end
+    return if @home_own
+    text = a.body
+    if text.starts_with?(TrnlPlay::Search::ERROR_MARK)
+      @home_loading = false
+      @home_error = @tr.message(text[1, text.size - 1])
+      refresh_main if @view == View::Home
+      return
+    end
+    h = TrnlPlay::Search.parse_home(text)
+    @home_visitor = h.visitor unless a.more || h.visitor.empty?
+    @home_shelves.concat(h.shelves)
+    @home_pages += 1
+    if !h.token.empty? && @home_pages < 5 && !@home_visitor.empty?
+      send_ask(ask("", h.token, @gen, home: true, visitor: @home_visitor))
+    else
+      @home_loading = false
+      @home_error = @tr.t("page.missing") if @home_shelves.empty?
+    end
+    if @view == View::Home
+      first = @main_list.selected.nil?
+      refresh_main
+      if first
+        i = @entries.index { |e| e.is_a?(TrnlPlay::Search::Card) }
+        @main_list.selected = i
+      end
+      update_actions
+    end
+    nil
+  end
+
+  # --- search ---------------------------------------------------------------
+
+  def search(raw : String) : Nil
+    q = raw.strip
+    if id = TrnlPlay::Search.playlist_id(q)
+      import_list(id)
+      return
+    end
+    hide_suggestions
+    return if q.empty?
+    # A new search while one runs takes its place: the worker answers the
+    # old one first, and that answer, of an older number, is dropped.
+    return if @searching && q == @last_query
+    @searching = true
+    @last_query = q
+    @lib.add_search(q)
+    @dirty = true
+    @gen += 1
+    @more_token = ""
+    @loading_more = false
+    show(View::Search) unless @view == View::Search
+    refresh_main
+    @cards = [] of TrnlPlay::Search::Card
+    send_ask(ask(q, "", @gen, kind: @search_kind == "songs" ? "" : @search_kind))
+    nil
+  end
+
+  # The worker's answer, on the UI thread: the first page of a search, or a
+  # further one. One for a search since replaced is dropped.
+  def show_results(a : TrnlPlay::Search::Answer) : Nil
+    @net_ok = !a.body.starts_with?(TrnlPlay::Search::ERROR_MARK + "search_net")
+    if a.home
+      home_answer(a)
+      return
+    end
+    unless a.lyrics.empty?
+      lyrics_answer(a)
+      return
+    end
+    unless a.radio.empty?
+      radio_page(a)
+      return
+    end
+    unless a.song.empty?
+      song_pages(a)
+      return
+    end
+    unless a.page.empty?
+      page_answer(a)
+      return
+    end
+    if !a.list.empty? && a.list == @page_list
+      artist_list_page(a)
+      return
+    end
+    unless a.list.empty?
+      list_page(a)
+      return
+    end
+    return unless a.gen == @gen
+    text = a.body
+    if a.more
+      @loading_more = false
+    else
+      @searching = false
+    end
+    if text.starts_with?(TrnlPlay::Search::ERROR_MARK)
+      # A page that failed stays asked for: the next scroll to the end tries again.
+      say(@tr.message(text[1, text.size - 1]), Ink::Error)
+      refresh_main
+      return
+    end
+    unless a.kind.empty?
+      return unless a.kind == @search_kind
+      cards, token = TrnlPlay::Search.parse_cards(text)
+      @more_token = token
+      if a.more
+        known = @cards.map(&.id)
+        cards.each { |c| @cards << c unless known.includes?(c.id) }
+      else
+        @cards = cards
+        @main_list.selected = nil
+        show(View::Search)
+        @main_list.selected = @cards.empty? ? nil : 0
+      end
+      refresh_main if @view == View::Search
+      update_actions
+      return
+    end
+    page = TrnlPlay::Search.parse_page(text)
+    @more_token = page.token
+    if a.more
+      # Pages repeat a few songs of the ones before; each is listed once.
+      known = @results.map(&.id)
+      page.tracks.each do |t|
+        next if known.includes?(t.id)
+        known << t.id
+        @results << t
+      end
+      refresh_main if @view == View::Search
+      update_actions
+      return
+    end
+    @results = page.tracks
+    @main_list.selected = nil
+    show(View::Search)
+    nil
+  end
+
+  # The list on screen in the middle: the shelves (Home, card searches) or
+  # the songs. A menu it opens closes when its owner leaves the screen.
+  def list_shown : Widget
+    cards_view? ? @shelf_view : @main_list
+  end
+
+  # The next page of results, when the list is near its end: scrolled there,
+  # moved there with the keys, or not yet filling its place at all.
+  def more_if_near_end : Nil
+    return unless @view == View::Search
+    count = cards_view? ? @cards.size : @results.size
+    return if @more_token.empty? || @loading_more || @searching || count == 0
+    if cards_view?
+      sel = @main_list.selected
+      return unless (!sel.nil? && sel >= count - 3) || @shelf_view.near_end?
+      @loading_more = true
+      send_ask(ask(@last_query, @more_token, @gen, kind: @search_kind == "songs" ? "" : @search_kind))
+      refresh_main
+      return
+    end
+    list_h = @main_list.bounds.h
+    view_h = @main_scroll.bounds.h
+    return if view_h <= 0
+    row_h = list_h / count.to_f32
+    sel = @main_list.selected
+    by_keys = !sel.nil? && sel >= count - 3
+    by_scroll = @main_scroll.offset + view_h >= list_h - 3 * row_h
+    unless by_keys || by_scroll || list_h <= view_h
+      return
+    end
+    @loading_more = true
+    send_ask(ask(@last_query, @more_token, @gen, kind: @search_kind == "songs" ? "" : @search_kind))
+    refresh_main
+    nil
+  end
+
+  # Earlier searches under the search box: the ones with *text* in them, or
+  # the latest while it is empty. Picking one searches for it again.
+  def suggest(text : String) : Nil
+    u = @ui
+    return if u.nil?
+    q = text.strip.downcase
+    hits = @lib.searches.select { |s| q.empty? || (s.downcase.includes?(q) && s.downcase != q) }
+    hits = hits[0, Math.min(hits.size, 8)]
+    if hits.empty?
+      hide_suggestions
+      return
+    end
+    m = Menu.new
+    hits.each do |h|
+      m.item("↺   #{h}") do
+        @search.text = h
+        search(h)
+      end
+    end
+    m.item(@tr.t("search.forget"), muted: true) do
+      @lib.clear_searches
+      @dirty = true
+      say(@tr.t("info.searches_forgotten"))
+    end
+    m.owner = @search
+    u.show_overlay(m, @search.bounds)
+    @suggestions = m
+    nil
+  end
+
+  def hide_suggestions : Nil
+    m = @suggestions
+    return if m.nil?
+    @suggestions = nil
+    u = @ui
+    u.hide_overlay if u && u.overlay == m
+    nil
+  end
+
+  # --- artists and albums ---------------------------------------------------
+
+  # Go to artist: their page. For a song whose pages are not known YouTube
+  # Music is asked for them first (look_up).
+  def go_artist(t : Track) : Nil
+    if t.artist_id.empty?
+      look_up(t, View::Artist)
+    else
+      open_page(View::Artist, t.artist_id, t.artist.split(", ")[0])
+    end
+    nil
+  end
+
+  # Go to album: its page, the same way.
+  def go_album(t : Track) : Nil
+    if t.album_id.empty?
+      look_up(t, View::Album)
+    else
+      open_page(View::Album, t.album_id, t.album)
+    end
+    nil
+  end
+
+  # The page *v* of song *t*, whose pages are not known yet: shown loading
+  # at once under the name known, while YouTube Music is asked for the
+  # song's own Go to artist and Go to album (song_pages).
+  def look_up(t : Track, v : View) : Nil
+    @looking = t
+    @looking_view = v
+    open_page(v, "?" + t.id, v == View::Artist ? t.artist.split(", ")[0] : t.album, ask: false)
+    send_ask(ask("", "", @gen, song: t.id))
+    nil
+  end
+
+  def song_pages(a : TrnlPlay::Search::Answer) : Nil
+    t = @looking
+    return if t.nil? || t.id != a.song || @page_id != "?" + t.id
+    @looking = nil
+    text = a.body
+    if text.starts_with?(TrnlPlay::Search::ERROR_MARK)
+      @page_loading = false
+      @page_error = @tr.message(text[1, text.size - 1])
+      refresh_main
+      return
+    end
+    found = TrnlPlay::Search.parse_song_pages(text, t.id)
+    artist_id, album_id = found || {"", ""}
+    # Kept with the song everywhere, so the next time goes straight there.
+    fill_pages(t.id, artist_id, album_id)
+    id = @looking_view == View::Artist ? artist_id : album_id
+    if id.empty?
+      @page_loading = false
+      @page_error = @tr.t(@looking_view == View::Artist ? "page.no_artist" : "page.no_album")
+      refresh_main
+      return
+    end
+    open_page(@looking_view, id, @page_name)
+    nil
+  end
+
+  # A song's pages, learned later, into the library, the queue and the
+  # lists on screen.
+  def fill_pages(id : String, artist_id : String, album_id : String) : Nil
+    return if artist_id.empty? && album_id.empty?
+    @dirty = true if @lib.fill_pages(id, artist_id, album_id)
+    TrnlPlay::Store.fill_pages(@queue, id, artist_id, album_id)
+    TrnlPlay::Store.fill_pages(@results, id, artist_id, album_id)
+    TrnlPlay::Store.fill_pages(@page_tracks, id, artist_id, album_id)
+    nil
+  end
+
+  # Shows *v* for page *id* at once, its name known so far, and asks for it
+  # (unless *ask* is false: the page is not known yet, see look_up).
+  def open_page(v : View, id : String, name : String, ask : Bool = true, thumb : String = "") : Nil
+    return if id.empty?
+    @page_id = id
+    @page_list = ""
+    @page_loading = true
+    @page_error = ""
+    @page_tracks = [] of Track
+    @page_name = name
+    @page_artist = ""
+    @page_artist_id = ""
+    @page_year = ""
+    @page_thumb = thumb
+    @releases = [] of TrnlPlay::Search::Release
+    if v == View::List
+      # A playlist comes as the artist's list of songs does, page by page.
+      @page_id = "list:" + id
+      @page_list = id
+      send_ask(ask("", "", @gen, id))
+    elsif ask
+      send_ask(ask("", "", @gen, page: id))
+    end
+    show(v)
+    nil
+  end
+
+  def page_answer(a : TrnlPlay::Search::Answer) : Nil
+    art_answer(a) if @art_waiting.delete(a.page)
+    return unless a.page == @page_id
+    text = a.body
+    @page_loading = false
+    if text.starts_with?(TrnlPlay::Search::ERROR_MARK)
+      @page_error = @tr.message(text[1, text.size - 1])
+      refresh_main
+      return
+    end
+    if @page_id.starts_with?("UC")
+      p = TrnlPlay::Search.parse_artist(text)
+      if p.found
+        @dirty = true if @lib.set_artist_art(@page_id, p.thumb)
+        @page_name = p.name
+        @page_thumb = p.thumb
+        @page_tracks = p.songs
+        @releases = p.releases
+        # The popular songs show at once; the list of all of them follows.
+        unless p.all_list.empty?
+          @page_list = p.all_list
+          send_ask(ask("", "", @gen, p.all_list))
+        end
+      else
+        @page_error = @tr.t("page.missing")
+      end
+    else
+      b = TrnlPlay::Search.parse_album(text, @page_id)
+      if b.found
+        @page_name = b.name
+        @page_artist = b.artist
+        @page_artist_id = b.artist_id
+        @page_year = b.year
+        @page_thumb = b.thumb
+        @page_tracks = b.tracks
+      else
+        @page_error = @tr.t("page.missing")
+      end
+    end
+    refresh_main
+    @main_list.selected = @page_tracks.empty? ? nil : 0
+    update_actions
+    nil
+  end
+
+  # A page of the list of all the artist's songs: the first takes the place
+  # of the popular ones, the rest follow, up to 500.
+  def artist_list_page(a : TrnlPlay::Search::Answer) : Nil
+    text = a.body
+    page = text.starts_with?(TrnlPlay::Search::ERROR_MARK) ? nil : TrnlPlay::Search.parse_list(text)
+    listing = @page_id == "list:" + @page_list
+    if page.nil? || !page.found
+      if listing
+        @page_loading = false
+        @page_error = text.starts_with?(TrnlPlay::Search::ERROR_MARK) ? @tr.message(text[1, text.size - 1]) : @tr.t("page.missing")
+      end
+      @page_list = ""
+      refresh_main
+      return
+    end
+    if listing && !a.more
+      @page_loading = false
+      @page_name = page.name unless page.name.empty?
+      if @page_thumb.empty? && (first = page.tracks.first?)
+        @page_thumb = first.thumb
+      end
+    end
+    if a.more
+      known = @page_tracks.map(&.id)
+      page.tracks.each { |t| @page_tracks << t unless known.includes?(t.id) }
+    elsif !page.tracks.empty?
+      @page_tracks = page.tracks
+    end
+    if !page.token.empty? && @page_tracks.size < 500
+      send_ask(ask("", page.token, @gen, @page_list))
+    else
+      @page_list = ""
+    end
+    refresh_main
+    update_actions
+    nil
+  end
+
+  # The playlist shown, as one of the library's, under its own name.
+  def save_list : Nil
+    return if @page_tracks.empty?
+    p = @lib.create_playlist(@lib.free_name(@page_name.empty? ? @tr.t("pl.imported_name") : @page_name))
+    @page_tracks.each { |t| p.add(t) }
+    @dirty = true
+    rebuild_playlists
+    say(@tr.t("info.pl_imported", p.name, @tr.songs(p.tracks.size)))
+    nil
+  end
+
+  # The artist's albums, or their singles and EPs, to open one.
+  def releases_menu(singles : Bool) : Nil
+    u = @ui
+    return if u.nil?
+    anchor = singles ? @singles_btn : @albums_btn
+    m = Menu.new
+    @releases.each do |r|
+      next if r.kind.empty? == singles
+      label = [r.title, singles ? r.kind : "", r.year].reject(&.empty?).join("  ·  ")
+      m.item(label) { open_page(View::Album, r.id, r.title) }
+    end
+    return if m.children.empty?
+    m.owner = anchor
+    u.show_overlay(m, anchor.bounds)
+    nil
+  end
+
+  # --- menus ----------------------------------------------------------------
+
+  # What can be done with the selected song in the list, at the pointer.
+  def song_menu(x : Float32, y : Float32) : Nil
+    u = @ui
+    t = selected_track
+    i = @main_list.selected
+    return if u.nil? || t.nil? || i.nil?
+    m = Menu.new
+    m.item(@tr.t("ctx.play")) { activate_main(i) }
+    m.item(@tr.t("act.next")) { play_next_selected }
+    m.item(@tr.t("act.queue")) { enqueue_selected }
+    m.item(@tr.t("act.radio")) { start_radio(t) }
+    m.rule
+    go_items(m, t)
+    m.rule
+    song_items(m, t, x, y)
+    m.item(@tr.t("pl.remove")) { remove_from_playlist } if @view == View::Playlist
+    m.owner = list_shown
+    u.show_overlay(m, Rect.new(x, y, 0_f32, 0_f32))
+    nil
+  end
+
+  # The same for song *i* of the queue.
+  def queue_menu(i : Int32, x : Float32, y : Float32) : Nil
+    u = @ui
+    return if u.nil? || i < 0 || i >= @queue.size
+    t = @queue[i]
+    m = Menu.new
+    m.item(@tr.t("ctx.play")) { play_queued(i) }
+    m.item(@tr.t("ctx.remove_queue")) { remove_queued }
+    m.item(@tr.t("act.radio")) { start_radio(t) }
+    m.rule
+    go_items(m, t)
+    m.rule
+    song_items(m, t, x, y)
+    m.owner = @queue_list
+    u.show_overlay(m, Rect.new(x, y, 0_f32, 0_f32))
+    nil
+  end
+
+  # Go to artist and Go to album, for a song that has them, and not to the
+  # page shown already.
+  def go_items(m : Menu, t : Track) : Nil
+    unless t.artist.empty? || (@view == View::Artist && !t.artist_id.empty? && t.artist_id == @page_id)
+      m.item(@tr.t("ctx.go_artist")) { go_artist(t) }
+    end
+    unless t.album.empty? || (@view == View::Album && t.album_id == @page_id)
+      m.item(@tr.t("ctx.go_album")) { go_album(t) }
+    end
+    nil
+  end
+
+  # Like, add to a playlist, copy its link.
+  def song_items(m : Menu, t : Track, x : Float32, y : Float32) : Nil
+    m.item(@tr.t(@lib.liked?(t.id) ? "ctx.unlike" : "ctx.like")) { like(t) }
+    m.item(@tr.t("act.add_to") + "…") { add_menu_at(Rect.new(x, y, 0_f32, 0_f32), list_shown, [t]) }
+    m.item(@tr.t("ctx.copy_link")) { copy_link(t) }
+    nil
+  end
+
+  # The song's YouTube Music address, on the clipboard.
+  def copy_link(t : Track) : Nil
+    ui = @ui
+    if ui && ui.clipboard.set("https://music.youtube.com/watch?v=#{t.id}")
+      say(@tr.t("info.link_copied"))
+    else
+      say(@tr.t("info.copy_failed"), Ink::Error)
+    end
+    nil
+  end
+
+  # What is not on the row of buttons: play next, and per view the rest.
+  def more_menu : Nil
+    u = @ui
+    return if u.nil?
+    m = Menu.new
+    if t = selected_track
+      m.item(@tr.t("act.next")) { play_next_selected }
+      m.item(@tr.t("act.radio")) { start_radio(t) }
+      go_items(m, t)
+      m.item(@tr.t("pl.remove")) { remove_from_playlist } if @view == View::Playlist
+    end
+    if (@view == View::Playlist || @view == View::Liked) && !view_tracks.empty?
+      m.item(@tr.t("pl.export")) { export_m3u }
+    end
+    if @view == View::Playlist
+      m.item(@tr.t("pl.rename")) { rename_playlist }
+      m.item(@tr.t("pl.delete")) { delete_playlist }
+    elsif @view == View::History && !@lib.history.empty?
+      m.item(@tr.t("history.clear")) { clear_history }
+    end
+    return if m.children.empty?
+    m.owner = @more_btn
+    u.show_overlay(m, @more_btn.bounds)
+    nil
+  end
+
+  # --- importing a playlist from a link -------------------------------------
+
+  # Reads the playlist page by page through the search worker; the last page
+  # makes it one of the library's playlists, under its own name.
+  def import_list(id : String) : Nil
+    unless @importing.empty?
+      say(@tr.t("info.pl_import_busy"))
+      return
+    end
+    @importing = id
+    @import_name = ""
+    @import_tracks = [] of Track
+    @search.text = ""
+    say(@tr.t("info.pl_importing"))
+    send_ask(ask("", "", @gen, id))
+    nil
+  end
+
+  def list_page(a : TrnlPlay::Search::Answer) : Nil
+    return unless a.list == @importing
+    text = a.body
+    if text.starts_with?(TrnlPlay::Search::ERROR_MARK)
+      @importing = ""
+      say(@tr.message(text[1, text.size - 1]), Ink::Error)
+      return
+    end
+    page = TrnlPlay::Search.parse_list(text)
+    unless page.found
+      @importing = ""
+      say(@tr.t("info.pl_missing"), Ink::Error)
+      return
+    end
+    @import_name = page.name unless a.more
+    @import_tracks.concat(page.tracks)
+    unless page.token.empty?
+      say(@tr.t("info.pl_importing_n", @import_name, @tr.songs(@import_tracks.size)))
+      send_ask(ask("", page.token, @gen, @importing))
+      return
+    end
+    @importing = ""
+    name = @import_name.empty? ? @tr.t("pl.imported_name") : @import_name
+    if @import_tracks.empty?
+      say(@tr.t("info.pl_import_empty", name), Ink::Error)
+      return
+    end
+    p = @lib.create_playlist(@lib.free_name(name))
+    @import_tracks.each { |t| p.add(t) }
+    @import_tracks = [] of Track
+    @dirty = true
+    rebuild_playlists
+    show_playlist(@lib.playlists.size - 1)
+    say(@tr.t("info.pl_imported", p.name, @tr.songs(p.tracks.size)))
+    nil
+  end
+
+  # --- playlists ------------------------------------------------------------
+
+  # One sidebar entry per playlist; songs dropped on one are added to it.
+  def rebuild_playlists : Nil
+    @pl_nav.clear
+    @pl_btns = [] of DropBtn
+    @lib.playlists.each_with_index do |p, i|
+      b = DropBtn.new(p.name, Look::Nav, -> { show_playlist(i); nil })
+      first = p.tracks.first?
+      b.tile = {tile_letter(p.name), first ? first.thumb : ""}
+      b.art = @art
+      b.badge = p.tracks.size.to_s
+      b.drop_kind = "song"
+      b.on_drop = ->(d : DragData) { add_dragged(d, i); nil }
+      b.drag_out = DragData.new("playlist", [i.to_s], p.name)
+      b.move_kind = "playlist"
+      b.on_move = ->(d : DragData) { move_playlist(d.items[0].to_i? || -1, i); nil }
+      b.set_active(@view == View::Playlist && @pl == i)
+      @pl_nav.add(b)
+      @pl_btns << b
+    end
+    nil
+  end
+
+  # The playlist (or the liked songs) as an M3U playlist under the music
+  # folder's Playlists, each song by its YouTube Music address, for players
+  # that open those. Answers the file's path, or nil when it could not be
+  # written.
+  def export_m3u : String?
+    tracks = view_tracks
+    return nil if tracks.empty?
+    name = (p = current_playlist) ? p.name : @tr.t("nav.liked")
+    path = File.join(File.join(@music_dir, "Playlists"), "#{clean_name(name, "playlist")}.m3u8")
+    body = String.build do |io|
+      io << "#EXTM3U\n"
+      tracks.each do |t|
+        who = t.artist.empty? ? t.title : "#{t.artist} - #{t.title}"
+        io << "#EXTINF:#{t.duration},#{who}\n"
+        io << "https://music.youtube.com/watch?v=#{t.id}\n"
+      end
+    end
+    if TrnlPlay::Disk.replace(path, body)
+      say(@tr.t("info.export_failed", system_path(path)), Ink::Error)
+      return nil
+    end
+    say(@tr.t("info.exported", tracks.size.to_s, system_path(path)))
+    path
+  end
+
+  # Playlist *from* to *to*'s place in the sidebar.
+  def move_playlist(from : Int32, to : Int32) : Nil
+    lists = @lib.playlists
+    return if from < 0 || from >= lists.size || to < 0 || to >= lists.size || from == to
+    p = lists.delete_at(from)
+    lists.insert(to, p)
+    @pl = moved_index(@pl, from, to) if @view == View::Playlist
+    @dirty = true
+    rebuild_playlists
+    nil
+  end
+
+  def show_playlist(i : Int32) : Nil
+    return if i < 0 || i >= @lib.playlists.size
+    @pl = i
+    show(View::Playlist)
+    nil
+  end
+
+  def add_menu_for_selected : Nil
+    add_menu(@add_to_btn, selected_tracks)
+  end
+
+  def add_menu_for_current : Nil
+    add_menu(@add_now, current_tracks)
+  end
+
+  def selected_tracks : Array(Track)
+    (t = selected_track) ? [t] : [] of Track
+  end
+
+  def current_tracks : Array(Track)
+    (t = current_track) ? [t] : [] of Track
+  end
+
+  # The menu under *anchor*: a new playlist with *tracks*, or one of the
+  # playlists there are to add them to.
+  def add_menu(anchor : Widget, tracks : Array(Track)) : Nil
+    add_menu_at(anchor.bounds, anchor, tracks)
+  end
+
+  # The same menu at *r*, for *owner*.
+  def add_menu_at(r : Rect, owner : Widget, tracks : Array(Track)) : Nil
+    return if tracks.empty?
+    u = @ui
+    return if u.nil?
+    m = Menu.new
+    m.item("+   #{@tr.t("pl.new")}…") { new_playlist(tracks) }
+    @lib.playlists.each_with_index do |p, i|
+      m.item("♫   #{p.name}") { add_to_playlist(i, tracks) }
+    end
+    m.owner = owner
+    u.show_overlay(m, r)
+    nil
+  end
+
+  def add_to_playlist(i : Int32, tracks : Array(Track)) : Nil
+    return if i < 0 || i >= @lib.playlists.size || tracks.empty?
+    p = @lib.playlists[i]
+    added = 0
+    tracks.each { |t| added += 1 if p.add(t) }
+    if tracks.size == 1
+      say(@tr.t(added == 1 ? "info.pl_added" : "info.pl_had", tracks[0].title, p.name))
+    else
+      say(@tr.t("info.pl_added_n", added.to_s, p.name))
+    end
+    @dirty = true if added > 0
+    refresh_main if @view == View::Playlist
+    update_actions
+    nil
+  end
+
+  # Asks for a name, then makes the playlist with *tracks* in it; an empty
+  # one opens, so songs can go in next.
+  def new_playlist(tracks : Array(Track)) : Nil
+    ask_name(@tr.t("pl.new_title"), @lib.free_name(@tr.t("pl.default_name")), @tr.t("pl.create")) do |name|
+      p = @lib.create_playlist(@lib.free_name(name))
+      tracks.each { |t| p.add(t) }
+      @dirty = true
+      rebuild_playlists
+      show_playlist(@lib.playlists.size - 1) if tracks.empty?
+      say(@tr.t("info.pl_created", p.name))
+      nil
+    end
+    nil
+  end
+
+  def rename_playlist : Nil
+    p = current_playlist
+    return if p.nil?
+    i = @pl
+    ask_name(@tr.t("pl.rename_title"), p.name, @tr.t("pl.save")) do |name|
+      if name != p.name
+        p.name = @lib.free_name(name)
+        @dirty = true
+        rebuild_playlists
+        show_playlist(i)
+        say(@tr.t("info.pl_renamed", p.name))
+      end
+      nil
+    end
+    nil
+  end
+
+  def delete_playlist : Nil
+    p = current_playlist
+    return if p.nil?
+    i = @pl
+    if u = @ui
+      Kilim.confirm(u, @tr.t("pl.delete_title"), @tr.t("pl.delete_msg", p.name), @tr.t("pl.delete")) { do_delete_playlist(i) }
+    else
+      do_delete_playlist(i)
+    end
+    nil
+  end
+
+  def do_delete_playlist(i : Int32) : Nil
+    return if i < 0 || i >= @lib.playlists.size
+    name = @lib.playlists[i].name
+    @lib.delete_playlist(i)
+    @dirty = true
+    rebuild_playlists
+    show(View::Search)
+    say(@tr.t("info.pl_deleted", name))
+    nil
+  end
+
+  def remove_from_playlist : Nil
+    p = current_playlist
+    i = @main_list.selected
+    return if p.nil? || i.nil? || i >= p.tracks.size
+    t = p.tracks[i]
+    p.remove(i)
+    @dirty = true
+    refresh_main
+    @main_list.selected = p.tracks.empty? ? nil : Math.min(i, p.tracks.size - 1)
+    update_actions
+    say(@tr.t("info.pl_removed", t.title, p.name))
+    nil
+  end
+
+  # Within a playlist: a song dragged to another place in it.
+  def dropped_main(d : DragData, at : Int32) : Nil
+    p = current_playlist
+    return if p.nil?
+    from = drag_index(d)
+    return if from < 0 || from >= p.tracks.size
+    to = at > from ? at - 1 : at
+    to = Math.min(Math.max(to, 0), p.tracks.size - 1)
+    return if to == from
+    p.move(from, to)
+    @dirty = true
+    refresh_main
+    @main_list.selected = to
+    update_actions
+    nil
+  end
+
+  def add_dragged(d : DragData, i : Int32) : Nil
+    if t = dragged_track(d)
+      add_to_playlist(i, [t])
+    end
+    nil
+  end
+
+  # A name typed in a dialog; *done* hears it, trimmed and not empty.
+  def ask_name(title : String, text : String, ok : String, &done : String -> Nil) : Nil
+    u = @ui
+    return if u.nil?
+    d = NameDialog.new(title, text, @tr.t("pl.placeholder"), ok, @tr.t("dialog.cancel"), ->(name : String?) {
+      u.close_modal
+      @dialog = nil
+      if n = name
+        n = n.strip
+        done.call(n) unless n.empty?
+      end
+      nil
+    })
+    @dialog = d
+    u.show_modal(d)
+    u.focus(d.field)
+    nil
+  end
+
+  # --- doing things with songs ----------------------------------------------
+
+  def activate_main(i : Int32) : Nil
+    if cards_view?
+      c = entry_card(i)
+      open_card(c) if c
+      return
+    end
+    tracks = view_tracks
+    return if i < 0 || i >= tracks.size
+    if @view == View::Search
+      play_now(tracks[i])
+    else
+      play_list(tracks, i)
+    end
+    nil
+  end
+
+  def play_selected : Nil
+    if cards_view? && @view == View::Search
+      c = entry_card(@main_list.selected)
+      open_card(c) if c
+      return
+    end
+    if @view == View::Search
+      t = selected_track
+      play_now(t) if t
+    else
+      play_list(view_tracks, 0)
+    end
+    nil
+  end
+
+  # Right after the playing song, and plays it.
+  def play_now(t : Track) : Nil
+    at = @current >= 0 ? @current + 1 : @queue.size
+    return engine_lost unless @player.play_url(t.url, at)
+    @queue.insert(at, t)
+    @current = at
+    queue_changed
+    show_now(@last_status)
+    nil
+  end
+
+  # The whole list becomes the queue, from song i.
+  def play_list(tracks : Array(Track), i : Int32) : Nil
+    return if tracks.empty?
+    stop_radio
+    return engine_lost unless @player.load(tracks.map(&.url), i)
+    @queue = tracks.dup
+    @current = i
+    queue_changed
+    show_now(@last_status)
+    nil
+  end
+
+  # The whole list in a shuffled order becomes the queue.
+  def play_shuffled : Nil
+    tracks = view_tracks
+    return if tracks.empty?
+    order = shuffled(tracks.size, (Time.monotonic.total_milliseconds.to_i64 % 2147483647_i64).to_i)
+    play_list(order.map { |k| tracks[k] }, 0)
+    say(@tr.t("info.shuffled"))
+    nil
+  end
+
+  def play_next_selected : Nil
+    t = selected_track
+    return if t.nil?
+    if @current < 0
+      play_now(t)
+      return
+    end
+    at = @current + 1
+    return engine_lost unless @player.insert(t.url, at)
+    @queue.insert(at, t)
+    queue_changed
+    say(@tr.t("info.next", t.title))
+    nil
+  end
+
+  def enqueue_selected : Nil
+    t = selected_track
+    return if t.nil?
+    return engine_lost unless @player.append(t.url)
+    @queue << t
+    # The engine plays an added song when nothing else is.
+    @current = @queue.size - 1 if @current < 0
+    queue_changed
+    say(@tr.t("info.added", t.title))
+    nil
+  end
+
+  def like_selected : Nil
+    t = selected_track
+    like(t) if t
+    nil
+  end
+
+  def like_current : Nil
+    t = current_track
+    like(t) if t
+    nil
+  end
+
+  def like(t : Track) : Nil
+    now = @lib.toggle_like(t)
+    @dirty = true
+    say(@tr.t(now ? "info.liked" : "info.unliked", t.title))
+    refresh_main
+    update_actions
+    show_now(@last_status)
+    nil
+  end
+
+  def like_dragged(d : DragData) : Nil
+    if t = dragged_track(d)
+      like(t) unless @lib.liked?(t.id)
+    end
+    nil
+  end
+
+  # A drag from the list in view carries "row:id".
+  def drag_index(d : DragData) : Int32
+    parts = (d.items[0]? || "").split(":")
+    parts.size < 2 ? -1 : (parts[0].to_i? || -1)
+  end
+
+  def dragged_track(d : DragData) : Track?
+    i = drag_index(d)
+    tracks = view_tracks
+    return nil if i < 0 || i >= tracks.size
+    parts = (d.items[0]? || "").split(":")
+    t = tracks[i]
+    t.id == parts[1]? ? t : nil
+  end
+
+  # A note from the engine: what is well again, or an error.
+  def heard(note : String) : Nil
+    @last_note = note
+    if note == "device_back"
+      @shown_error = ""
+      say(@tr.message(note), Ink::Muted)
+    elsif note == "reached"
+      say(@tr.message(note), Ink::Muted) if @away_said
+      @away_said = false
+      @net_ok = true
+    else
+      say(@tr.message(note), Ink::Error)
+    end
+    nil
+  end
+
+  def norm_text : String
+    "≈  " + @tr.t(@lib.normalize ? "norm.on" : "norm.off")
+  end
+
+  def toggle_normalize : Nil
+    @lib.normalize = !@lib.normalize
+    @norm_btn.set_active(@lib.normalize)
+    @norm_btn.text = norm_text
+    @player.normalize(@lib.normalize)
+    @dirty = true
+    say(@tr.t(@lib.normalize ? "info.norm_on" : "info.norm_off"))
+    nil
+  end
+
+  def clear_history : Nil
+    return if @lib.history.empty?
+    if u = @ui
+      Kilim.confirm(u, @tr.t("history.clear_title"), @tr.t("history.clear_msg"), @tr.t("history.clear")) { do_clear_history }
+    else
+      do_clear_history
+    end
+    nil
+  end
+
+  def do_clear_history : Nil
+    @lib.clear_history
+    @dirty = true
+    show(@view)
+    nil
+  end
+
+  # --- backup -----------------------------------------------------------------
+
+  # The library as it is now, into a file the user chooses.
+  def back_up : Nil
+    note_place(@last_status)
+    if save = @lib.to_save
+      day = Time.local.to_s("%Y-%m-%d")
+      ask_file(Wanted.new(true, @tr.t("set.backup"), @tr.t("backup.kind"), "#{@tr.t("backup.name")}-#{day}.json"), save.body)
+    else
+      say(@tr.message(@lib.problem), Ink::Error)
+    end
+    nil
+  end
+
+  # A backup the user chooses, into the library.
+  def choose_backup : Nil
+    if @lib.to_save
+      ask_file(Wanted.new(false, @tr.t("set.restore"), @tr.t("backup.kind")))
+    else
+      say(@tr.message(@lib.problem), Ink::Error)
+    end
+    nil
+  end
+
+  # One dialog at a time: neither button does anything until it is answered.
+  def ask_file(w : Wanted, text : String = "") : Nil
+    @backup_btn.enabled = false
+    @restore_btn.enabled = false
+    @backups.send(TrnlPlay::Backup::Ask.new(w, text))
+    nil
+  end
+
+  # The dialog is closed, and the file chosen in it written or read.
+  def backup_answer(a : TrnlPlay::Backup::Answer) : Nil
+    @backup_btn.enabled = true
+    @restore_btn.enabled = true
+    if !a.problem.empty?
+      say(@tr.message(a.problem), Ink::Error)
+    elsif a.path.empty?
+      # Closed without a file.
+    elsif a.saving
+      say(@tr.t("info.backed_up", system_path(a.path)))
+    elsif b = Library.backup(a.text)
+      bring(b, a.path)
+    else
+      say(@tr.t("msg.backup_damaged", TrnlPlay::Disk.leaf(a.path)), Ink::Error)
+    end
+    nil
+  end
+
+  # Backup *b*, read from *path*: into an empty library as it is, else as the
+  # user says.
+  def bring(b : Library, path : String) : Nil
+    if b.counts.none?
+      say(@tr.t("msg.backup_empty", TrnlPlay::Disk.leaf(path)), Ink::Error)
+      return
+    end
+    u = @ui
+    if u.nil? || @lib.counts.none?
+      restore_backup(b, true)
+      return
+    end
+    d = ChoiceDialog.new(@tr.t("set.restore"),
+      [@tr.t("backup.has", counted(b.counts)), @tr.t("backup.here", counted(@lib.counts))],
+      [@tr.t("backup.add_note"), @tr.t("backup.put_note"), @tr.t("backup.copy_note")],
+      [@tr.t("backup.put"), @tr.t("backup.add")], @tr.t("dialog.cancel"), ->(i : Int32) {
+      u.close_modal
+      @choice = nil
+      restore_backup(b, i == 0) if i >= 0
+      nil
+    })
+    @choice = d
+    u.show_modal(d)
+    u.focus(d.answers.last)
+    nil
+  end
+
+  def counted(n : TrnlPlay::Store::Counts) : String
+    "#{@tr.t("nav.liked")} #{n.liked}  ·  #{@tr.t("nav.playlists")} #{n.playlists}  ·  #{@tr.t("nav.history")} #{n.history}"
+  end
+
+  # Backup *b* in the library's place, or, not *whole*, what is missing here
+  # added from it. The library as it was is copied first, or nothing is done.
+  def restore_backup(b : Library, whole : Bool) : Nil
+    note_place(@last_status)
+    unless @lib.counts.none? || @lib.set_aside(Time.local.to_s("%Y-%m-%d-%H%M%S"))
+      say(@tr.t("msg.backup_no_copy", system_path(File.dirname(@lib.file_path))), Ink::Error)
+      return
+    end
+    came = whole ? @lib.take(b) : @lib.add(b)
+    @lib.join(b)
+    show_library
+    say(came.none? ? @tr.t("info.backup_same") : @tr.t("info.backup_in", counted(came)))
+    nil
+  end
+
+  # All that shows the library, or was set from it, after it was exchanged.
+  def show_library : Nil
+    @player.normalize(@lib.normalize)
+    @player.crossfade(@lib.crossfade)
+    @norm_btn.set_active(@lib.normalize)
+    @autoplay_btn.set_active(@lib.autoplay)
+    stop_radio unless @lib.autoplay || @radio_started
+    apply_theme
+    rebuild_playlists
+    # Home is made anew: what is still asked for was for the old one.
+    @mixes = {} of String => String
+    @home_loading = false
+    @view = View::Settings
+    set_lang(@lib.lang)
+    show_island(@last_status)
+    nil
+  end
+
+  # --- the queue ------------------------------------------------------------
+
+  def current_track : Track?
+    @current >= 0 && @current < @queue.size ? @queue[@current] : nil
+  end
+
+  def queue_changed : Nil
+    @dirty = true
+    refresh_queue
+    refresh_main
+    nil
+  end
+
+  def refresh_queue : Nil
+    sel = @queue_list.selected
+    @queue_list.rows = @queue.map_with_index do |t, i|
+      ListRow.new(t.title, t.byline, key: "#{i}:#{t.id}")
+    end
+    @queue_list.tiles = tiles(@queue)
+    @queue_list.marks = @queue.map_with_index do |t, i|
+      {i == @current, false, t.duration > 0 ? clock(t.duration.to_f) : ""}
+    end
+    @queue_list.selected = sel if sel && sel < @queue.size
+    @queue_count.text = @tr.songs(@queue.size)
+    if t = current_track
+      @q_cover.set(tile_letter(t.title), t.thumb)
+      @q_now_title.text = t.title
+      @q_now_detail.text = t.artist
+    else
+      @q_cover.set("")
+      @q_now_title.text = @tr.t("player.idle")
+      @q_now_detail.text = ""
+    end
+    update_queue_buttons
+    nil
+  end
+
+  def update_queue_buttons : Nil
+    has = !(@queue_list.selected.nil?)
+    @q_play.enabled = has
+    @q_remove.enabled = has
+    @q_shuffle.enabled = @queue.size - (@current + 1) > 1
+    @q_clear.enabled = !@queue.empty?
+    nil
+  end
+
+  def play_queued(i : Int32) : Nil
+    return if i < 0 || i >= @queue.size
+    engine_lost unless @player.play_index(i)
+    look_soon
+    nil
+  end
+
+  def play_queued_selected : Nil
+    i = @queue_list.selected
+    play_queued(i) if i
+    nil
+  end
+
+  def remove_queued : Nil
+    i = @queue_list.selected
+    return if i.nil? || i >= @queue.size
+    return engine_lost unless @player.remove(i)
+    @queue.delete_at(i)
+    if i < @current
+      @current -= 1
+    elsif i == @current && @current >= @queue.size
+      @current = -1
+    end
+    @queue_list.selected = nil
+    queue_changed
+    nil
+  end
+
+  # A song dragged to a new place: at is where it was dropped, counted in the
+  # list as it was.
+  def dropped(d : DragData, at : Int32) : Nil
+    key = d.items[0]? || ""
+    parts = key.split(":")
+    return if parts.size < 2
+    from = parts[0].to_i
+    to = at > from ? at - 1 : at
+    move(from, to)
+    nil
+  end
+
+  def move(from : Int32, to : Int32) : Nil
+    return if from == to || from < 0 || from >= @queue.size || to < 0 || to >= @queue.size
+    return engine_lost unless @player.move(from, to)
+    t = @queue.delete_at(from)
+    @queue.insert(to, t)
+    @current = moved_index(@current, from, to)
+    @queue_list.selected = to
+    queue_changed
+    nil
+  end
+
+  def shuffle_queue : Nil
+    from = @current + 1
+    rest = @queue[from, @queue.size - from]
+    return if rest.size < 2
+    seed = (Time.monotonic.total_milliseconds.to_i64 % 2147483647_i64).to_i
+    return engine_lost unless @player.shuffle(seed)
+    shuffled(rest.size, seed).each_with_index { |k, i| @queue[from + i] = rest[k] }
+    queue_changed
+    say(@tr.t("info.shuffled"))
+    nil
+  end
+
+  def clear_queue : Nil
+    return if @queue.empty?
+    if u = @ui
+      Kilim.confirm(u, @tr.t("queue.clear_title"), @tr.t("queue.clear_msg"), @tr.t("queue.clear")) { do_clear }
+    else
+      do_clear
+    end
+    nil
+  end
+
+  def do_clear : Nil
+    return engine_lost unless @player.clear
+    stop_radio
+    @queue = [] of Track
+    @current = -1
+    queue_changed
+    show_now(@last_status)
+    nil
+  end
+
+  # --- transport ------------------------------------------------------------
+
+  def toggle_pause : Nil
+    s = @last_status
+    if s.idle && !@queue.empty?
+      # The queue ran out, or nothing started yet: from the top.
+      play_queued(@current >= 0 ? @current : 0)
+      return
+    end
+    engine_lost unless @player.toggle_pause
+    look_soon
+    nil
+  end
+
+  # The engine does what it is told within milliseconds, but the next tick is
+  # up to a quarter of a second away: a button pressed would show it so late.
+  def look_soon : Nil
+    w = @window
+    return if w.nil? || @look_due
+    @look_due = true
+    w.after(10) { @look_due = false; tick; nil }
+    nil
+  end
+
+  @look_due = false
+
+  # The playing song and whether it plays, on the system's media panel.
+  def show_panel(s : Status) : Nil
+    p = @panel
+    return if p.nil?
+    t = current_track
+    if t.nil?
+      p.clear
+      return
+    end
+    p.show(t.id, t.title, t.artist, t.album, panel_url(t.thumb))
+    p.state = s.idle ? STOPPED : (s.paused ? PAUSED : PLAYING)
+    length = s.duration || t.duration.to_f
+    p.timeline(length, s.position || 0.0, !s.idle && !s.paused && !s.buffering)
+    nil
+  end
+
+  # A media key, from the keyboard or a headset; see trnl_play/media_keys.
+  def media_key(k : MediaKey) : Nil
+    @media_seen += 1
+    s = @last_status
+    playing = !s.idle && !s.paused
+    case k
+    in .play_pause? then toggle_pause
+    in .play?       then toggle_pause unless playing
+    in .pause?, .stop?
+      toggle_pause if playing
+    in .next?       then following
+    in .previous?   then previous
+    in .none?
+    end
+    nil
+  end
+
+  def following : Nil
+    @player.next
+    look_soon
+    nil
+  end
+
+  def previous : Nil
+    @player.previous
+    look_soon
+    nil
+  end
+
+  def cycle_repeat : Nil
+    @lib.repeat = (@lib.repeat + 1) % 3
+    @player.repeat(@lib.repeat)
+    @repeat_btn.icon = repeat_icon
+    @repeat_btn.set_active(@lib.repeat > 0)
+    @dirty = true
+    say(repeat_name)
+    nil
+  end
+
+  def seek_fraction(f : Float64) : Nil
+    d = @last_status.duration
+    return if d.nil? || d <= 0
+    @player.seek_to((f * d * 1000).to_i)
+    look_soon
+    nil
+  end
+
+  def preview_seek(f : Float64) : Nil
+    d = @last_status.duration
+    @pos_text.text = clock(f * d) if d
+    nil
+  end
+
+  def set_volume(f : Float64) : Nil
+    v = (f * 100).round.to_i
+    @player.set_volume(v)
+    @lib.volume = v
+    if @muted_at >= 0
+      @muted_at = -1
+      @mute_btn.icon = "volume"
+      @mute_btn.set_active(false)
+    end
+    @dirty = true
+    nil
+  end
+
+  def engine_lost : Nil
+    say(@tr.t("info.engine_lost"), Ink::Error)
+    nil
+  end
+
+  # Where the last session stopped: the queue, cued and paused at its place.
+  def restore : Nil
+    @player.set_volume(@lib.volume)
+    @player.repeat(@lib.repeat)
+    @player.normalize(@lib.normalize)
+    @player.crossfade(@lib.crossfade)
+    @repeat_btn.set_active(@lib.repeat > 0)
+    return if @lib.queue.empty?
+    @queue = @lib.queue.dup
+    @current = @lib.current >= 0 ? @lib.current : 0
+    @player.load(@queue.map(&.url), @current, @lib.position.to_i)
+    refresh_queue
+    refresh_main
+    # What is wrong with the library stays on show.
+    say(@tr.t("info.restored", @queue[@current].title)) if @lib.problem.empty?
+    nil
+  end
+
+  # --- every quarter second -------------------------------------------------
+
+  # Lyrics kept for a song, as if the worker had sent them (the screenshots).
+  def keep_lyrics(id : String, l : TrnlPlay::Lyrics::Lyrics) : Nil
+    @lyrics_cache[id] = l
+    nil
+  end
+
+  # Shows *queue* playing at *current* as *s* says, without the engine: what
+  # the screenshots show. tick leaves it alone from here.
+  def stage(queue : Array(Track), current : Int32, s : Status) : Nil
+    @staged = true
+    @queue = queue
+    @current = current
+    @last_status = s
+    @status_at = Time.monotonic
+    refresh_queue
+    refresh_main
+    show_now(s)
+    show_island(s)
+    nil
+  end
+
+  def tick : Nil
+    if @staged
+      show_island(@last_status)
+      update_side
+      return
+    end
+    fade_message
+    while note = @player.note?
+      heard(note)
+    end
+    s = @player.status
+    unless s.alive
+      say(@tr.t("info.engine_stopped"), Ink::Error)
+      return
+    end
+    # The engine says how it stands ten times a second; silent for seconds,
+    # it is stuck in the audio driver. The rest of the app goes on.
+    if @player.silent_ms > STUCK_MS
+      unless @stuck_said
+        @stuck_said = true
+        say(@tr.message("engine_stuck"), Ink::Error)
+      end
+    elsif @stuck_said
+      @stuck_said = false
+      @shown_error = ""
+      say(@tr.message("device_back"), Ink::Muted)
+    end
+    @last_status = s
+    @status_at = Time.monotonic
+    away = unreachable?(s.error)
+    if away
+      @away_said = true
+      @net_ok = false
+    end
+    if s.error != @shown_error
+      @shown_error = s.error
+      say(@tr.message(s.error), Ink::Error) unless s.error.empty?
+    elsif away && @info.text.empty?
+      # On show for as long as the music waits.
+      say(@tr.message(s.error), Ink::Error)
+    end
+    if s.index != @current && !(s.index < 0 && s.buffering)
+      @current = s.index
+      refresh_queue
+      refresh_main
+      load_lyrics if @view == View::Lyrics
+    end
+    if (t = current_track) && !s.buffering && !s.paused && (s.position || 0.0) > 0.5 && t.id != @last_played
+      @last_played = t.id
+      @lib.played(t)
+      @dirty = true
+      refresh_main if @view == View::History
+      update_actions
+    end
+    show_now(s) unless @hidden
+    show_panel(s)
+    show_island(s)
+    count_listening(s)
+    update_side unless @hidden
+    persist(s)
+    more_if_near_end
+    radio_tick
+    lyrics_clock
+    nil
+  end
+
+  # The window is minimised: nobody sees what a tick would write in it, so it
+  # is not written, and nothing is drawn, until it is back.
+  @hidden = false
+
+  def hidden=(on : Bool) : Nil
+    return if on == @hidden
+    @hidden = on
+    return if on
+    show_now(@last_status)
+    update_side
+    lyrics_clock
+    nil
+  end
+
+  # --- radio ----------------------------------------------------------------
+  # A radio is YouTube Music's endless list of songs like one song. Started
+  # from the "…" menu it becomes the queue; with autoplay on, the end of any
+  # queue goes on with the radio of its last song. Its pages come through the
+  # search worker and are added to the end of the queue as it nears its end.
+
+  def start_radio(t : Track) : Nil
+    play_list([t], 0)
+    @radio_started = true
+    begin_radio(t.id)
+    say(@tr.t("info.radio_starting", t.title))
+    nil
+  end
+
+  def begin_radio(id : String) : Nil
+    @radio_dry = 0
+    @radio_seed = id
+    @radio_token = ""
+    @radio_loading = true
+    @radio_gen += 1
+    send_ask(ask("", "", @radio_gen, radio: id))
+    nil
+  end
+
+  def stop_radio : Nil
+    @radio_started = false
+    @radio_seed = ""
+    @radio_token = ""
+    @radio_loading = false
+    @radio_gen += 1
+    nil
+  end
+
+  def toggle_autoplay : Nil
+    @lib.autoplay = !@lib.autoplay
+    @autoplay_btn.set_active(@lib.autoplay)
+    @dirty = true
+    stop_radio unless @lib.autoplay || @radio_started
+    say(@tr.t(@lib.autoplay ? "info.autoplay_on" : "info.autoplay_off"))
+    nil
+  end
+
+  # Asks for more of the radio when the queue is three songs from its end;
+  # with autoplay, starts one when the last song of the queue is playing.
+  def radio_tick : Nil
+    return if @radio_loading || @queue.empty? || @current < 0
+    if @radio_seed.empty?
+      return unless @lib.autoplay && @lib.repeat == 0 && @current == @queue.size - 1
+      return if @last_status.idle || Time.monotonic < @radio_at
+      if t = current_track
+        @radio_started = false
+        begin_radio(t.id)
+      end
+      return
+    end
+    return if @radio_token.empty? || @current < @queue.size - 3
+    @radio_loading = true
+    send_ask(ask("", @radio_token, @radio_gen, radio: @radio_seed))
+    nil
+  end
+
+  # A page of the radio, on the UI thread: its songs not in the queue yet go
+  # to its end. One for a radio since stopped is dropped.
+  def radio_page(a : TrnlPlay::Search::Answer) : Nil
+    return unless a.radio == @radio_seed && a.gen == @radio_gen
+    @radio_loading = false
+    text = a.body
+    if text.starts_with?(TrnlPlay::Search::ERROR_MARK)
+      # Autoplay tries again after a while, and says so the first time only.
+      say(@tr.message(text[1, text.size - 1]), Ink::Error) if @radio_started || !@radio_failed
+      stop_radio
+      @radio_failed = true
+      @radio_at = Time.monotonic + Time::Span.milliseconds(RADIO_AGAIN_MS.to_i64)
+      return
+    end
+    @radio_failed = false
+    page = TrnlPlay::Search.parse_radio(text)
+    @radio_token = page.token
+    known = @queue.map(&.id)
+    added = 0
+    page.tracks.each do |t|
+      next if known.includes?(t.id)
+      return engine_lost unless @player.append(t.url)
+      known << t.id
+      @queue << t
+      added += 1
+    end
+    @radio_dry = added == 0 ? @radio_dry + 1 : 0
+    stop_radio if @radio_dry >= 3 || page.token.empty?
+    queue_changed
+    if !a.more && @radio_started
+      seed = @queue.find { |t| t.id == a.radio }
+      say(@tr.t("info.radio_started", seed ? seed.title : "", @tr.songs(@queue.size)))
+    end
+    nil
+  end
+
+  # --- the main panel's colour ---------------------------------------------
+
+  @tone_from : Color? = nil
+  @tone_to : Color? = nil
+  @tone_t : Float64 = 1.0
+  @tone_timer : Int32? = nil
+  TONE_MS = 320.0
+
+  # The main panel's top takes a faint tint of the playing song's cover, and
+  # none without one. A change eases over TONE_MS.
+  def update_tone : Nil
+    t = current_track
+    plain = TrnlPlay::Style.surface(dark?)
+    base = plain
+    if t && (a = @art)
+      if tone = a.tone(t.thumb)
+        base = tone
+      elsif a.tone_coming?(t.thumb)
+        # In a few milliseconds: no detour through the plain surface.
+        return
+      end
+    end
+    target = TrnlPlay::Sidebar.mix(base, plain, dark? ? 0.8 : 0.88)
+    return if target == @tone_to
+    @tone_from = @main_panel.tone || target
+    @tone_to = target
+    @tone_t = 0.0
+    w = @window
+    if w.nil?
+      @main_panel.tone = target
+      return
+    end
+    @tone_timer ||= w.every(16) { step_tone; nil }
+    nil
+  end
+
+  def step_tone : Nil
+    @tone_t = Math.min(1.0, @tone_t + 16.0 / TONE_MS)
+    from = @tone_from
+    to = @tone_to
+    if from && to
+      e = 1.0 - (1.0 - @tone_t) ** 3
+      @main_panel.tone = TrnlPlay::Sidebar.mix(from, to, e)
+    end
+    if @tone_t >= 1.0 && (w = @window) && (id = @tone_timer)
+      w.cancel_timer(id)
+      @tone_timer = nil
+    end
+    nil
+  end
+
+  # --- the sidebar ------------------------------------------------------------
+
+  # Whether YouTube Music answered the last ask (nil: nothing asked yet).
+  property net_ok : Bool? = nil
+  @listen_at : Time::Span = Time.monotonic
+  @listen_ms : Float64 = 0.0
+
+  # Time a song plays is added to its hour in the library's listening log.
+  def count_listening(s : Status) : Nil
+    now = Time.monotonic
+    if !s.idle && !s.paused && !s.buffering && !@stuck_said && current_track
+      # A tick late by more than a second (a sleep, a hang) counts a second.
+      @listen_ms += Math.min((now - @listen_at).total_milliseconds, 1000.0)
+      if @listen_ms >= 1000
+        secs = (@listen_ms / 1000).to_i
+        @lib.listen(local_hour(Time.local), secs)
+        @listen_ms -= secs * 1000
+      end
+    end
+    @listen_at = now
+    nil
+  end
+
+  # The sidebar's numbers: the week, the counts, the status rows.
+  def update_side : Nil
+    s = @last_status
+    playing = !s.idle && !s.paused && !current_track.nil?
+    @listen_card.update(@lib.listening, local_hour(Time.local), playing)
+    @nav_liked.badge = @lib.liked.empty? ? "" : @lib.liked.size.to_s
+    net = @net_ok
+    @net_row.set(@tr.t(net == false ? "side.ytm_off" : "side.ytm"), net == true)
+    no_dev = s.error.starts_with?("no_device") || s.error == "device_lost" || @stuck_said
+    @dev_row.set(@tr.t(no_dev ? "side.no_audio" : "side.audio"), playing && !no_dev)
+    nil
+  end
+
+  # --- the player bar and keeping the library -------------------------------
+
+  def show_now(s : Status) : Nil
+    update_tone
+    t = current_track
+    if t.nil? || s.idle
+      @now_title.text = @queue.empty? ? @tr.t("player.idle") : @tr.t("player.ended")
+      @now_detail.text = @queue.empty? ? @tr.t("player.idle_detail") : @tr.songs(@queue.size)
+      @pp_btn.icon = "play"
+      @seek.enabled = false
+      @seek.value = 0.0
+      @pos_text.text = "0:00"
+      @dur_text.text = "0:00"
+      @like_now.enabled = false
+      @like_now.icon = "heart"
+      @add_now.enabled = false
+      @now_cover.set("")
+      return
+    end
+    @now_title.text = t.title
+    @now_cover.set(tile_letter(t.title), t.thumb)
+    detail = [t.artist, t.album].reject(&.empty?).join(" · ")
+    @now_detail.text = s.buffering ? "#{detail}   ·   #{@tr.t("player.loading")}" : detail
+    @pp_btn.icon = s.paused ? "play" : "pause"
+    liked = @lib.liked?(t.id)
+    @like_now.enabled = true
+    @like_now.icon = liked ? "heart-fill" : "heart"
+    @like_now.set_active(liked)
+    @add_now.enabled = true
+    @shuffle_now.enabled = @queue.size - @current > 2
+    pos = s.position || 0.0
+    dur = s.duration || t.duration.to_f64
+    @seek.enabled = dur > 0
+    @seek.step = dur > 0 ? 5.0 / dur : 0.05
+    unless @seek.dragging?
+      @seek.value = dur > 0 ? pos / dur : 0.0
+      @pos_text.text = clock(pos)
+    end
+    @dur_text.text = clock(dur)
+    @vol.value = s.volume / 100.0 unless @vol.dragging?
+    nil
+  end
+
+  # The library onto the disk when something changed, and the position now
+  # and then while playing. The task that writes it says later how it went.
+  def persist(s : Status) : Nil
+    select
+    when err = @saved.receive
+      written(err.is_a?(String) ? err : "")
+    else
+      nil
+    end
+    return if @writing
+    playing = !s.idle && !s.paused
+    waited = (Time.monotonic - @last_save).total_milliseconds >= SAVE_EVERY_MS
+    # What the disk refused is tried again with the position, not at every tick.
+    return unless waited ? (@dirty || playing) : (@dirty && !@unsaved)
+    note_place(s)
+    @last_save = Time.monotonic
+    if save = @lib.to_save
+      # What changes from here on is for the next one.
+      @dirty = false
+      @writing = true
+      @saves.send(save)
+    else
+      written(@lib.problem)
+    end
+    nil
+  end
+
+  # The queue and where in it the music is, into the library.
+  def note_place(s : Status) : Nil
+    @lib.queue = @queue
+    @lib.current = @current
+    if p = s.position
+      @lib.position = p unless s.idle
+    end
+    @lib.position = 0.0 if @current < 0
+    nil
+  end
+
+  # A save ended: "" or a message code, said once, until one goes through;
+  # what is not saved stays to be saved.
+  def written(err : String) : Nil
+    @writing = false
+    say(@tr.message(err), Ink::Error) unless err.empty? || @unsaved
+    @unsaved = !err.empty?
+    @dirty = true if @unsaved
+    nil
+  end
+
+  # The last save, waited for. One the disk refuses is tried a few times
+  # more: another program may hold the file for a moment.
+  def quit : Nil
+    # Both would write the same file.
+    if @writing
+      err = @saved.receive
+      written(err.is_a?(String) ? err : "")
+    end
+    5.times do |n|
+      sleep 100 if n > 0
+      note_place(@player.status)
+      written(@lib.save || "")
+      break unless @unsaved
+    end
+    nil
+  end
+
+  def focus_search : Nil
+    if u = @ui
+      u.focus(@search)
+    end
+    nil
+  end
+end

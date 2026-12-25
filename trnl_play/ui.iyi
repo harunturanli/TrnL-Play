@@ -1,0 +1,1175 @@
+# Widgets TrnL Play draws itself, built on kilim's Widget: text and buttons whose
+# text can change (the window switches language), a bar for the position and
+# the volume, a list that plays on double-click, covers, menus and the
+# lyrics. Their colours come from the app stylesheet (trnl_play/style): each has a
+# style type or a kilim type and reads `style`.
+
+module trnl_play/ui
+
+import std/float
+import std/math::{Math}
+import github.com/tuntii/kilim/kilim/geom::{Rect, Size}
+import github.com/tuntii/kilim/kilim/canvas::{Canvas, Color, Font}
+import github.com/tuntii/kilim/kilim/event::*
+import github.com/tuntii/kilim/kilim/widget::*
+import github.com/tuntii/kilim/kilim/box::{Box, Axis}
+import github.com/tuntii/kilim/kilim/list_view::{ListView}
+import github.com/tuntii/kilim/kilim/textbox::{Textbox}
+import github.com/tuntii/kilim/kilim/scroll::{Scroll}
+import github.com/tuntii/kilim/kilim/wrap
+import github.com/tuntii/kilim/kilim/gradient
+import trnl_play/covers::{Covers}
+import trnl_play/fit
+import trnl_play/stretch::{Stretch}
+import trnl_play/icons
+import trnl_play/lyrics
+
+# What a text is, rather than its colour, so it follows the theme: a class
+# the stylesheet colours (label.muted, label.error).
+pub enum Ink
+  Fg
+  Muted
+  Error
+end
+
+pub def ink_class(i : Ink) : String
+  case i
+  in .fg?    then ""
+  in .muted? then "muted"
+  in .error? then "error"
+  end
+end
+
+# The sizes of text TrnL Play uses besides kilim's default.
+pub TITLE_SIZE = 30_f32
+pub SECTION_SIZE = 17_f32
+pub LYRICS_SIZE = 22_f32
+# The control of a setting is this wide.
+pub CONTROL_W = 190_f32
+
+# One line of text whose text and colour can change. Too long for its width,
+# it ends in "…"; it sits in the middle of its height. A label to the
+# stylesheet; a font given here beats the sheet's.
+pub class Text < Widget
+  getter text : String
+  getter ink : Ink
+  @font : Font? = nil
+
+  def initialize(@text : String, @ink : Ink = Ink::Fg, sizing : Sizing = Sizing.fit)
+    self.sizing = sizing
+    c = TrnlPlay::Ui.ink_class(@ink)
+    add_class(c) unless c.empty?
+  end
+
+  pub def style_type : String
+    "label"
+  end
+
+  pub def font : Font
+    @font || style.font
+  end
+
+  pub def bold=(b : Bool) : Nil
+    self.font = Font.new(font.size, b)
+  end
+
+  pub def font=(f : Font) : Nil
+    @font = f
+    invalidate
+  end
+
+  pub def text=(s : String) : Nil
+    return if s == @text
+    @text = s
+    invalidate
+  end
+
+  pub def ink=(i : Ink) : Nil
+    return if i == @ink
+    old = TrnlPlay::Ui.ink_class(@ink)
+    remove_class(old) unless old.empty?
+    @ink = i
+    c = TrnlPlay::Ui.ink_class(i)
+    add_class(c) unless c.empty?
+    invalidate
+  end
+
+  pub def preferred(c : Canvas) : Size
+    f = font
+    Size.new(c.measure(@text, f).w, c.line_height(f))
+  end
+
+  pub def draw(c : Canvas) : Nil
+    f = font
+    s = TrnlPlay::Fit.fit(c, @text, bounds.w, f)
+    y = bounds.y + (bounds.h - c.line_height(f)) / 2
+    c.text(bounds.x, y, s, style.color, f)
+  end
+end
+
+# A time that runs: see Fit.digits.
+pub class Clock < Text
+  pub def preferred(c : Canvas) : Size
+    f = font
+    Size.new(TrnlPlay::Fit.digits_width(c, @text, f), c.line_height(f))
+  end
+
+  pub def draw(c : Canvas) : Nil
+    f = font
+    return super if TrnlPlay::Fit.digits_width(c, @text, f) > bounds.w
+    TrnlPlay::Fit.digits(c, bounds.x, bounds.y + (bounds.h - c.line_height(f)) / 2, @text, style.color, f)
+  end
+end
+
+pub enum Look
+  # A filled rounded button.
+  Normal
+  # Filled with the accent colour: the main action.
+  Primary
+  # No background until hovered: toolbars.
+  Flat
+  # A sidebar entry: full width, an icon and text on the left.
+  Nav
+  # An icon alone in a circle.
+  Icon
+  # The player bar's round play button.
+  Play
+end
+
+pub def look_class(l : Look) : String
+  case l
+  in .normal?  then ""
+  in .primary? then "primary"
+  in .flat?    then "flat"
+  in .nav?     then "nav"
+  in .icon?    then "icon"
+  in .play?    then "play"
+  end
+end
+
+# A button whose text and icon can change; also a toggle (active) and can be
+# disabled. Its look is a class of the `btn` type: primary, flat, nav, icon,
+# play; active and off are classes too.
+pub class Btn < Widget
+  getter text : String
+  getter icon : String = ""
+  getter active : Bool = false
+  getter enabled : Bool = true
+  property on_click : (-> Nil)?
+  # Something at its right edge: a count (the sidebar's), drawn muted.
+  getter badge : String = ""
+  # A cover in place of the icon (a playlist in the sidebar): {letter, thumb}.
+  property tile : Tuple(String, String)? = nil
+  property art : Covers? = nil
+
+  def initialize(@text : String, @look : Look = Look::Normal, @on_click : (-> Nil)? = nil, sizing : Sizing = Sizing.fit, icon : String = "")
+    self.sizing = sizing
+    @icon = icon
+    c = TrnlPlay::Ui.look_class(@look)
+    add_class(c) unless c.empty?
+  end
+
+  pub def style_type : String
+    "btn"
+  end
+
+  pub def text=(s : String) : Nil
+    return if s == @text
+    @text = s
+    invalidate
+  end
+
+  pub def icon=(s : String) : Nil
+    return if s == @icon
+    @icon = s
+    invalidate
+  end
+
+  pub def badge=(s : String) : Nil
+    return if s == @badge
+    @badge = s
+    invalidate
+  end
+
+  pub def enabled=(on : Bool) : Nil
+    return if on == @enabled
+    @enabled = on
+    on ? remove_class("off") : add_class("off")
+    invalidate
+  end
+
+  # Outlined in the accent colour: something dragged is over it.
+  getter marked : Bool = false
+
+  pub def marked=(on : Bool) : Nil
+    return if on == @marked
+    @marked = on
+    invalidate
+  end
+
+  pub def set_active(on : Bool) : Nil
+    return if on == @active
+    @active = on
+    on ? add_class("active") : remove_class("active")
+    invalidate
+  end
+
+  pub def focusable? : Bool
+    @enabled
+  end
+
+  def icon_side : Float32
+    return 26_f32 if @tile
+    @look.play? ? 22_f32 : 18_f32
+  end
+
+  def lead? : Bool
+    !@icon.empty? || !@tile.nil?
+  end
+
+  # The icon, or the cover in its place.
+  def draw_lead(c : Canvas, r : Rect, col : Color) : Nil
+    if t = @tile
+      TrnlPlay::Ui.draw_cover(c, r, t[0], t[1], @art, 6_f32)
+    else
+      TrnlPlay::Icons.draw(c, @icon, r, col)
+    end
+  end
+
+  pub def preferred(c : Canvas) : Size
+    s = style
+    h = s.height > 0 ? s.height : 32_f32
+    if @text.empty? && lead?
+      return Size.new(h, h)
+    end
+    w = s.padding.l + s.padding.r + c.measure(@text, s.font).w
+    w += icon_side + 10 if lead?
+    w += c.measure(@badge).w + 12 unless @badge.empty?
+    Size.new(w, h)
+  end
+
+  pub def draw(c : Canvas) : Nil
+    s = style
+    b = bounds
+    # In a taller row it keeps its own height, in the middle.
+    h = s.height > 0 ? s.height : 32_f32
+    b = Rect.new(b.x, b.y + (b.h - h) / 2, b.w, h) if b.h > h + 1
+    rad = Canvas.corner(b, s.radius)
+    if s.shadow_color.a > 0
+      c.shadow(b, rad, s.shadow_x, s.shadow_y, s.shadow_blur, s.shadow_spread, s.shadow_color)
+    end
+    s.paint_background(c, b, rad)
+    if s.border_color.a > 0 && s.border_width > 0
+      c.stroke_round_rect(b, rad, s.border_color)
+    end
+    fg = s.color
+    c.stroke_round_rect(b, rad, c.palette.focus_ring) if focused
+    if @marked
+      c.stroke_round_rect(b, rad, c.palette.accent, 2_f32)
+    end
+    f = s.font
+    lh = c.line_height(f)
+    if @text.empty?
+      side = icon_side
+      draw_lead(c, Rect.new(b.x + (b.w - side) / 2, b.y + (b.h - side) / 2, side, side), fg) if lead?
+      return
+    end
+    left = @look.nav? || !@badge.empty?
+    x = b.x + s.padding.l
+    room = b.w - s.padding.l - s.padding.r
+    unless @badge.empty?
+      bw = c.measure(@badge).w
+      c.text(b.x + b.w - s.padding.r - bw, b.y + (b.h - c.line_height) / 2, @badge, c.palette.muted)
+      room -= bw + 12
+    end
+    if lead?
+      side = icon_side
+      room -= side + 10
+    end
+    t = TrnlPlay::Fit.fit(c, @text, Math.max(room, 0_f32), f)
+    tw = c.measure(t, f).w
+    unless left
+      used = tw + (lead? ? icon_side + 10 : 0_f32)
+      x = b.x + (b.w - used) / 2
+    end
+    if lead?
+      side = icon_side
+      draw_lead(c, Rect.new(x, b.y + (b.h - side) / 2, side, side), fg)
+      x += side + 10
+    end
+    c.text(x, b.y + (b.h - lh) / 2, t, fg, f)
+  end
+
+  pub def handle(e : Event, ui : Context) : Bool
+    return false unless @enabled
+    case e
+    when MouseDown
+      return false unless e.button.left?
+      self.pressed = true
+      invalidate
+      true
+    when MouseUp
+      return false unless pressed
+      self.pressed = false
+      invalidate
+      click if bounds.contains?(e.x, e.y)
+      true
+    when KeyDown
+      return false unless e.key.space? || e.key.enter?
+      click unless e.repeat
+      true
+    else
+      false
+    end
+  end
+
+  def click : Nil
+    if f = @on_click
+      f.call
+    end
+  end
+end
+
+# A horizontal bar, 0 to 1: click or drag to set, the wheel and the arrow
+# keys step. on_change hears the value once the drag ends; on_preview hears it
+# while the drag goes on. It is thin, and thicker with a thumb while the
+# pointer is on it. Its style (seek-bar): background the played part (a
+# gradient across the whole bar), border-color the rest, color the thumb.
+pub class Bar < Widget
+  getter value : Float64 = 0.0
+  getter enabled : Bool = true
+  property step : Float64 = 0.05
+  property on_change : (Float64 -> Nil)?
+  property on_preview : (Float64 -> Nil)?
+
+  def initialize(@on_change : (Float64 -> Nil)? = nil, sizing : Sizing = Sizing.fill)
+    self.sizing = sizing
+  end
+
+  pub def style_type : String
+    "seek-bar"
+  end
+
+  pub def value=(v : Float64) : Nil
+    v = v.clamp(0.0, 1.0)
+    return if v == @value
+    @value = v
+    invalidate unless @dragging
+  end
+
+  pub def enabled=(on : Bool) : Nil
+    return if on == @enabled
+    @enabled = on
+    @dragging = false unless on
+    invalidate
+  end
+
+  pub def dragging? : Bool
+    @dragging
+  end
+
+  pub def focusable? : Bool
+    @enabled
+  end
+
+  pub def preferred(c : Canvas) : Size
+    Size.new(80_f32, 20_f32)
+  end
+
+  def shown : Float64
+    @dragging ? @drag_value : @value
+  end
+
+  INSET = 6_f32
+
+  pub def draw(c : Canvas) : Nil
+    b = bounds
+    s = style
+    x0 = b.x + INSET
+    w = b.w - 2 * INSET
+    return if w <= 0
+    cy = b.y + b.h / 2
+    live = (hovered || @dragging) && @enabled
+    thick = live ? 6_f32 : 4_f32
+    track = Rect.new(x0, cy - thick / 2, w, thick)
+    c.fill_round_rect(track, thick / 2, s.border_color)
+    fw = (w * shown).to_f32
+    if fw > 0
+      c.push_clip(Rect.new(x0, track.y, fw, thick))
+      if @enabled
+        s.paint_background(c, track, thick / 2)
+      else
+        c.fill_round_rect(track, thick / 2, c.palette.muted)
+      end
+      c.pop_clip
+    end
+    if live || focused
+      k = 13_f32
+      c.shadow(Rect.new(x0 + fw - k / 2, cy - k / 2, k, k), k / 2, 0_f32, 1_f32, 4_f32, 0_f32, Color.new(0_u8, 0_u8, 0_u8, 70_u8))
+      c.fill_round_rect(Rect.new(x0 + fw - k / 2, cy - k / 2, k, k), k / 2, s.color)
+    end
+  end
+
+  def at(x : Float32) : Float64
+    w = bounds.w - 2 * INSET
+    return 0.0 if w <= 0
+    ((x - bounds.x - INSET) / w).to_f64.clamp(0.0, 1.0)
+  end
+
+  def commit(v : Float64) : Nil
+    @value = v.clamp(0.0, 1.0)
+    invalidate
+    if f = @on_change
+      f.call(@value)
+    end
+  end
+
+  pub def handle(e : Event, ui : Context) : Bool
+    return false unless @enabled
+    case e
+    when MouseDown
+      return false unless e.button.left?
+      @dragging = true
+      @drag_value = at(e.x)
+      preview
+      invalidate
+      true
+    when MouseMove
+      return false unless @dragging
+      @drag_value = at(e.x)
+      preview
+      invalidate
+      true
+    when MouseUp
+      return false unless @dragging
+      @dragging = false
+      commit(@drag_value)
+      true
+    when Wheel
+      commit(@value + (e.dy > 0 ? @step : -@step))
+      true
+    when KeyDown
+      if e.key.right? || e.key.up?
+        commit(@value + @step)
+      elsif e.key.left? || e.key.down?
+        commit(@value - @step)
+      elsif e.key.home?
+        commit(0.0)
+      elsif e.key.end?
+        commit(1.0)
+      else
+        return false
+      end
+      true
+    else
+      false
+    end
+  end
+
+  def preview : Nil
+    if f = @on_preview
+      f.call(@drag_value)
+    end
+  end
+
+  @dragging = false
+  @drag_value = 0.0
+end
+
+# A column painted as its style says, whose top fades from *tone* into its
+# background: the main panel under the playing song's colour.
+pub class FadePanel < Box
+  FADE_H = 280_f32
+  getter tone : Color? = nil
+
+  pub def tone=(t : Color?) : Nil
+    return if t == @tone
+    @tone = t
+    invalidate
+  end
+
+  pub def draw(c : Canvas) : Nil
+    s = style
+    b = bounds
+    k = Canvas.corner(b, s.radius)
+    c.shadow(b, k, s.shadow_x, s.shadow_y, s.shadow_blur, s.shadow_spread, s.shadow_color) if s.shadow_color.a > 0
+    s.paint_background(c, b, k)
+    if (t = @tone) && s.gradient.nil?
+      draw_fade(c, Rect.new(b.x, b.y, b.w, Math.min(FADE_H, b.h)), k, t, s.background)
+    end
+    children.each { |w| w.draw(c) if c.visible?(w.bounds) }
+  end
+
+  # As fill_gradient would, but every column between the corners is the same:
+  # one is made, and stretched.
+  def draw_fade(c : Canvas, r : Rect, k : Float32, from : Color, to : Color) : Nil
+    d = c.density
+    h = (r.h * d).round.to_i
+    return if h <= 0 || r.w <= 2 * k
+    made = {from, to, h, k, d}
+    if made != @fade_made
+      @fade_made = made
+      n = Stretch.end_px(k, d)
+      g = Kilim::Gradient::Gradient.new(180_f32, [Kilim::Gradient::Stop.new(from, 0_f32), Kilim::Gradient::Stop.new(to, 1_f32)])
+      @fade.set(c, g.render(2 * n + 1, h, k * d), n)
+    end
+    @fade.draw(c, r)
+  end
+
+  @fade = Stretch.new
+  @fade_made : Tuple(Color, Color, Int32, Float32, Float32)? = nil
+end
+
+# The window's outermost column: it tells the covers when a frame of the
+# window begins and ends, so they know what is on the screen.
+pub class Root < Box
+  property art : Covers? = nil
+  # How many have been drawn.
+  getter frames : Int32 = 0
+
+  pub def draw(c : Canvas) : Nil
+    @frames += 1
+    a = @art
+    a.begin_frame(c) if a
+    super
+    a.end_frame if a
+  end
+end
+
+# A list that plays: a double-click or Enter on a row calls on_activate. With
+# no rows it shows empty_text.
+pub class TrackList < ListView
+  property on_activate : (Int32 -> Nil)?
+  # A right click on a row: it is selected first, then this hears the row
+  # and the pointer, for a menu there.
+  property on_context : Proc(Int32, Float32, Float32, Nil)? = nil
+  property empty_text : String = ""
+  # A tile per row, left of its text: {letter, cover address}. The cover is
+  # drawn when art has it, the letter on grey until then. Rows past the end
+  # of tiles are drawn as kilim draws them.
+  property tiles : Array(Tuple(String, String)) = [] of Tuple(String, String)
+  # Per row: {playing, liked, length}. The playing song has ▶ in its number's
+  # place and its title in the accent colour; ♥ and the length are at the
+  # row's right.
+  property marks : Array(Tuple(Bool, Bool, String)) = [] of Tuple(Bool, Bool, String)
+  property art : Covers? = nil
+
+  # A row: its number (a play sign under the pointer), a rounded cover, the
+  # title over the artist and album, then ♥ and the length.
+  def draw_row(c : Canvas, i : Int32, rr : Rect) : Nil
+    r = rows[i]
+    tile = @tiles[i]?
+    if tile.nil? || r.header
+      super
+      return
+    end
+    hot = hover_row == i
+    if selected == i
+      c.fill_round_rect(rr, 8_f32, c.palette.row_selected)
+      c.stroke_round_rect(rr, 8_f32, c.palette.focus_ring) if focused
+    elsif hot
+      c.fill_round_rect(rr, 8_f32, c.palette.row_hover)
+    end
+    mark = @marks[i]? || {false, false, ""}
+    playing = mark[0]
+    x = rr.x + 10
+    mid = rr.y + (rr.h - c.line_height) / 2
+    k = 14_f32
+    col = Rect.new(x, rr.y, 28_f32, rr.h)
+    if hot || playing
+      TrnlPlay::Icons.draw(c, "play", Rect.new(col.x + (col.w - k) / 2, rr.y + (rr.h - k) / 2, k, k), playing ? c.palette.accent : c.palette.fg)
+    else
+      n = (i + 1).to_s
+      TrnlPlay::Fit.digits(c, col.x + (col.w - TrnlPlay::Fit.digits_width(c, n)) / 2, mid, n, c.palette.muted)
+    end
+    x += col.w + 8
+    side = rr.h - 14
+    t = Rect.new(x, rr.y + 7, side, side)
+    draw_cover(c, t, tile[0], tile[1], @art, 6_f32)
+    # The right: ♥ 3:12, the length right-aligned.
+    right = rr.x + rr.w - 14
+    unless mark[2].empty?
+      right -= TrnlPlay::Fit.digits_width(c, mark[2])
+      TrnlPlay::Fit.digits(c, right, mid, mark[2], c.palette.muted)
+      right -= 16
+    end
+    if mark[1]
+      right -= k
+      TrnlPlay::Icons.draw(c, "heart-fill", Rect.new(right, rr.y + (rr.h - k) / 2, k, k), c.palette.accent)
+      right -= 10
+    end
+    tx = t.x + side + 12
+    room = right - 12 - tx
+    y = rr.y + (rr.h - 2 * c.line_height) / 2
+    c.text(tx, y, TrnlPlay::Fit.fit(c, r.title, room), playing ? c.palette.accent : c.palette.fg)
+    c.text(tx, y + c.line_height, TrnlPlay::Fit.fit(c, r.detail, room), c.palette.muted) unless r.detail.empty?
+  end
+
+  pub def handle(e : Event, ui : Context) : Bool
+    case e
+    when MouseDown
+      if e.button.right?
+        return false if @on_context.nil?
+        # Selected as a left click would.
+        super(MouseDown.new(e.x, e.y, MouseButton::Left), ui)
+        if (i = selected) && (f = @on_context)
+          f.call(i, e.x, e.y)
+        end
+        return true
+      end
+      handled = super
+      if e.button.left? && e.clicks == 2
+        activate
+      end
+      handled
+    when KeyDown
+      if e.key.enter? && !e.repeat && !e.mods.primary
+        activate
+        return true
+      end
+      super
+    else
+      super
+    end
+  end
+
+  def activate : Nil
+    i = selected
+    return if i.nil?
+    if f = @on_activate
+      f.call(i)
+    end
+  end
+
+  pub def draw(c : Canvas) : Nil
+    if rows.empty? && !@empty_text.empty?
+      c.text(bounds.x + 4, bounds.y + 6, TrnlPlay::Fit.fit(c, @empty_text, bounds.w - 8), c.palette.muted)
+      return
+    end
+    super
+  end
+end
+
+# kilim's text box, with a placeholder that can change. With *clearable* it
+# shows a × at its right while it has text: a click on it, or Escape, empties
+# it. *on_click* hears a click in it, *on_clear* that it was emptied.
+pub class SearchBox < Textbox
+  property clearable : Bool = false
+  property on_click : (-> Nil)? = nil
+  property on_clear : (-> Nil)? = nil
+
+  pub def placeholder=(s : String) : Nil
+    @placeholder = s
+    invalidate
+  end
+
+  def cross : Rect
+    Rect.new(bounds.x + bounds.w - 30, bounds.y, 30_f32, bounds.h)
+  end
+
+  def crossed? : Bool
+    @clearable && !text.empty?
+  end
+
+  pub def draw(c : Canvas) : Nil
+    super
+    return unless crossed?
+    r = cross
+    m = c.measure("×")
+    c.text(r.x + (r.w - m.w) / 2, r.y + (r.h - c.line_height) / 2, "×", c.palette.muted)
+  end
+
+  pub def handle(e : Event, ui : Context) : Bool
+    case e
+    when MouseDown
+      if crossed? && e.button.left? && cross.contains?(e.x, e.y)
+        empty
+        return true
+      end
+      handled = super
+      if e.button.left? && (f = @on_click)
+        f.call
+      end
+      handled
+    when KeyDown
+      if e.key.escape? && crossed?
+        empty
+        return true
+      end
+      super
+    else
+      super
+    end
+  end
+
+  def empty : Nil
+    self.text = ""
+    invalidate
+    if f = @on_clear
+      f.call
+    end
+    nil
+  end
+end
+
+# The letter a tile shows: the first letter or digit of *s*, upper case.
+pub def tile_letter(s : String) : String
+  s.each_char do |ch|
+    return ch.upcase.to_s if ch.alphanumeric?
+  end
+  "♪"
+end
+
+# A cover's stand-in: a grey step of the surface with the letter on it, so
+# the covers that did arrive carry the colour.
+pub def draw_tile(c : Canvas, r : Rect, letter : String, radius : Float32 = 0_f32) : Nil
+  c.fill_round_rect(r, radius, c.palette.button_bg)
+  m = c.measure(letter)
+  c.text(r.x + (r.w - m.w) / 2, r.y + (r.h - c.line_height) / 2, letter, c.palette.muted)
+  nil
+end
+
+# The cover at *thumb* if art has it, else the tile (and art is asked for it,
+# so it is drawn once it arrives).
+pub def draw_cover(c : Canvas, r : Rect, letter : String, thumb : String, art : Covers?, radius : Float32 = 0_f32) : Nil
+  return if art && art.draw(c, r, thumb, radius)
+  draw_tile(c, r, letter, radius)
+end
+
+# A square for album art: the cover at *thumb* once art has it, until then
+# *letter* on grey; with neither, an empty square.
+pub class Cover < Widget
+  getter letter : String = ""
+  getter thumb : String = ""
+  property art : Covers? = nil
+  # Its corners.
+  property radius : Float32 = 8_f32
+
+  def initialize(@side : Float32)
+    self.sizing = Sizing.fixed(@side)
+  end
+
+  pub def set(letter : String, thumb : String = "") : Nil
+    return if letter == @letter && thumb == @thumb
+    @letter = letter
+    @thumb = thumb
+    invalidate
+  end
+
+  pub def preferred(c : Canvas) : Size
+    Size.new(@side, @side)
+  end
+
+  pub def draw(c : Canvas) : Nil
+    b = bounds
+    side = Math.min(b.w, b.h)
+    r = Rect.new(b.x, b.y + (b.h - side) / 2, side, side)
+    if @letter.empty?
+      c.fill_round_rect(r, @radius, c.palette.button_bg)
+      return
+    end
+    draw_cover(c, r, @letter, @thumb, @art, @radius)
+  end
+end
+
+# A button things can be dragged onto (drop_kind, on_drop); it lights up while
+# one is over it. With drag_out it can be dragged itself, and other buttons
+# like it taken as a drop of move_kind (on_move): a playlist in the sidebar
+# moved to another's place.
+pub class DropBtn < Btn
+  property drop_kind : String? = nil
+  property on_drop : (DragData -> Nil)? = nil
+  property drag_out : DragData? = nil
+  property move_kind : String? = nil
+  property on_move : (DragData -> Nil)? = nil
+
+  pub def accepts_drop?(d : DragData) : Bool
+    return !@on_drop.nil? if @drop_kind == d.kind
+    own = @drag_out
+    !@on_move.nil? && @move_kind == d.kind && !(own && own.items == d.items)
+  end
+
+  pub def drag_start(x : Float32, y : Float32) : DragData?
+    @drag_out
+  end
+
+  pub def drag_over(d : DragData, x : Float32, y : Float32) : Nil
+    self.marked = true
+  end
+
+  pub def drag_leave : Nil
+    self.marked = false
+  end
+
+  pub def drop(d : DragData, x : Float32, y : Float32) : Bool
+    self.marked = false
+    if d.kind == @move_kind && (m = @on_move)
+      m.call(d)
+    elsif f = @on_drop
+      f.call(d)
+    end
+    true
+  end
+end
+
+# The line between groups in a Menu, and in the sidebar.
+pub class Rule < Widget
+  pub def preferred(c : Canvas) : Size
+    Size.new(1_f32, 9_f32)
+  end
+
+  pub def draw(c : Canvas) : Nil
+    b = bounds
+    c.fill_rect(Rect.new(b.x + 8, b.y + 4, b.w - 16, 1), c.palette.border)
+  end
+end
+
+# A scroll over a column of rows *pitch* apart (a row and the spacing after
+# it) that shows only whole rows: the room left at its foot stays empty.
+pub class RowScroll < Scroll
+  def initialize(child : Widget, @pitch : Float32, @spacing : Float32)
+    super(child)
+  end
+
+  pub def layout(r : Rect, c : Canvas) : Nil
+    h = ((r.h + @spacing) / @pitch).floor * @pitch - @spacing
+    super(h > 0 ? Rect.new(r.x, r.y, r.w, h) : r, c)
+  end
+end
+
+# One line of a Menu; picking it closes the menu, then calls *action*.
+class MenuItem < Widget
+  def initialize(@text : String, @action : -> Nil, @muted : Bool = false)
+  end
+
+  pub def preferred(c : Canvas) : Size
+    Size.new(Math.min(c.measure(@text).w + 2 * 14, 320_f32), 34_f32)
+  end
+
+  pub def draw(c : Canvas) : Nil
+    c.fill_round_rect(bounds, 6_f32, c.palette.button_hover) if hovered
+    c.text(bounds.x + 14, bounds.y + (bounds.h - c.line_height) / 2, TrnlPlay::Fit.fit(c, @text, bounds.w - 28), @muted ? c.palette.muted : c.palette.fg)
+  end
+
+  pub def handle(e : Event, ui : Context) : Bool
+    case e
+    when MouseDown
+      e.button.left?
+    when MouseUp
+      if bounds.contains?(e.x, e.y)
+        ui.hide_overlay
+        @action.call
+      end
+      true
+    else
+      false
+    end
+  end
+end
+
+# A list of choices shown under a button (Ui#show_overlay): a white card that
+# closes when one is picked, or on a click elsewhere.
+pub class Menu < Box
+  def initialize
+    super(Axis::Column, [] of Widget, 4_f32, 0_f32)
+  end
+
+  pub def item(text : String, muted : Bool = false, &action : -> Nil) : Nil
+    add(MenuItem.new(text, action, muted))
+  end
+
+  # A thin line between groups of items; none at the top or twice in a row.
+  pub def rule : Nil
+    return if children.empty? || children.last.is_a?(Rule)
+    add(Rule.new)
+  end
+
+  pub def draw(c : Canvas) : Nil
+    TrnlPlay::Ui.popup(c, bounds)
+    super
+  end
+end
+
+# A popup's card: rounded, on a soft shadow, with a hairline.
+pub def popup(c : Canvas, b : Rect) : Nil
+  c.shadow(b, 12_f32, 0_f32, 8_f32, 24_f32, 0_f32, Color.new(0_u8, 0_u8, 0_u8, c.palette.dark ? 150_u8 : 50_u8))
+  c.fill_round_rect(b, 12_f32, c.palette.popup_bg)
+  c.stroke_round_rect(b, 12_f32, c.palette.border)
+  nil
+end
+
+# A name to type (a new playlist, or a new name for one): a title, a text
+# box that starts with *text* selected, and Cancel / *ok_text*. Enter is OK,
+# Escape is Cancel. *done* hears the name, or nil for Cancel; the caller
+# closes the modal in it.
+pub class NameDialog < Box
+  getter field : SearchBox
+
+  def initialize(title : String, text : String, placeholder : String, ok_text : String, cancel_text : String, @done : String? -> Nil)
+    done = @done
+    @field = SearchBox.new(placeholder, text, on_submit: ->(s : String) { done.call(s); nil })
+    @field.sizing = Sizing.fixed(320_f32)
+    @field.select_all
+    cancel = Btn.new(cancel_text, Look::Normal, -> { done.call(nil); nil })
+    ok = Btn.new(ok_text, Look::Primary, -> { done.call(@field.text); nil })
+    spacer = Box.new(Axis::Row, [] of Widget, sizing: Sizing.fill)
+    buttons = Box.new(Axis::Row, [spacer, cancel, ok] of Widget, spacing: 8_f32)
+    heading = Text.new(title, Ink::Fg)
+    heading.bold = true
+    super(Axis::Column, [heading, @field, buttons] of Widget, 18_f32, 14_f32)
+  end
+
+  pub def draw(c : Canvas) : Nil
+    TrnlPlay::Ui.popup(c, bounds)
+    super
+  end
+
+  pub def submit : Nil
+    @done.call(@field.text)
+  end
+
+  pub def handle(e : Event, ui : Context) : Bool
+    return false unless e.is_a?(KeyDown)
+    return false unless e.key.escape?
+    @done.call(nil)
+    true
+  end
+end
+
+# A question with several answers, a button each: a heading, lines of what it
+# is about, muted lines of what the answers do. *done* hears which one, the
+# first being 0, or -1 for Escape and Cancel. The last is the main one.
+pub class ChoiceDialog < Box
+  getter answers : Array(Btn)
+
+  def initialize(title : String, about : Array(String), notes : Array(String), answers : Array(String), cancel_text : String, @done : Int32 -> Nil)
+    done = @done
+    @answers = answers.map_with_index { |s, i| Btn.new(s, i == answers.size - 1 ? Look::Primary : Look::Normal, -> { done.call(i); nil }) }
+    heading = Text.new(title, Ink::Fg)
+    heading.bold = true
+    spacer = Box.new(Axis::Row, [] of Widget, sizing: Sizing.fill)
+    cancel = Btn.new(cancel_text, Look::Normal, -> { done.call(-1); nil })
+    buttons = Box.new(Axis::Row, [spacer, cancel] of Widget, spacing: 8_f32)
+    @answers.each { |b| buttons.add(b) }
+    kids = [heading] of Widget
+    kids << Box.new(Axis::Column, about.map { |s| Text.new(s, Ink::Fg).as(Widget) }, spacing: 4_f32)
+    kids << Box.new(Axis::Column, notes.map { |s| Text.new(s, Ink::Muted).as(Widget) }, spacing: 4_f32)
+    kids << buttons
+    super(Axis::Column, kids, 18_f32, 14_f32)
+  end
+
+  pub def draw(c : Canvas) : Nil
+    TrnlPlay::Ui.popup(c, bounds)
+    super
+  end
+
+  pub def handle(e : Event, ui : Context) : Bool
+    return false unless e.is_a?(KeyDown)
+    return false unless e.key.escape?
+    @done.call(-1)
+    true
+  end
+end
+
+# A song's lyrics, in a larger font. Synced ones follow the song: the line
+# being sung is bold and kept a little above the middle, the others are
+# dimmed, and a click on a line plays from it. The wheel scrolls; the view
+# follows the song again a few seconds later. Lines that do not fit are
+# wrapped.
+pub class LyricsView < Widget
+  PAD = 18_f32
+  # How long the view stays where the wheel left it, in song milliseconds.
+  HOLD = 5000
+
+  property on_seek : (Int32 -> Nil)?
+
+  def initialize
+    self.sizing = Sizing.fill
+  end
+
+  # New lines, or none and a message in their place.
+  pub def set(lines : Array(TrnlPlay::Lyrics::Line), message : String) : Nil
+    @lines = lines
+    @message = message
+    @current = -1
+    @offset = 0_f32
+    @target = 0_f32
+    @hold_until = -1
+    @hover = -1
+    @layout_w = -1_f32
+    invalidate
+  end
+
+  pub def lines : Array(TrnlPlay::Lyrics::Line)
+    @lines
+  end
+
+  pub def current : Int32
+    @current
+  end
+
+  pub def timed? : Bool
+    @lines.any? { |l| l.start >= 0 }
+  end
+
+  # Where the song is, in milliseconds: picks the line and eases toward it.
+  pub def position=(ms : Int32) : Nil
+    @ms = ms
+    return unless timed?
+    cur = -1
+    @lines.each_with_index do |l, i|
+      break if l.start > ms
+      cur = i if l.start >= 0
+    end
+    if cur != @current
+      @current = cur
+      invalidate
+    end
+    @hold_until = -1 if @hold_until >= 0 && (ms > @hold_until || ms < @hold_until - HOLD - 1000)
+    return if @hold_until >= 0 || @layout_w < 0
+    @target = follow_target
+    step = @target - @offset
+    return if step.abs < 0.5_f32
+    @offset = step.abs < 2 ? @target : @offset + step * 0.45_f32
+    invalidate
+  end
+
+  def follow_target : Float32
+    return 0_f32 if @current < 0 || @current >= @tops.size
+    clamp_offset(@tops[@current] + @heights[@current] / 2 - bounds.h * 0.4_f32)
+  end
+
+  def clamp_offset(v : Float32) : Float32
+    most = @total_h + 2 * PAD - bounds.h
+    most = 0_f32 if most < 0
+    v < 0 ? 0_f32 : (v > most ? most : v)
+  end
+
+  REGULAR = Font.new(LYRICS_SIZE)
+  BOLD = Font.new(LYRICS_SIZE, true)
+
+  # Each line's rows and place for a width; kept until the width changes.
+  # Wrapped as bold, so a line keeps its rows when it becomes the one sung.
+  def ensure_layout(c : Canvas, w : Float32) : Nil
+    return if w == @layout_w
+    @layout_w = w
+    lh = c.line_height(REGULAR)
+    @rows = [] of Array(String)
+    @tops = [] of Float32
+    @heights = [] of Float32
+    y = 0_f32
+    @lines.each do |l|
+      rows = [] of String
+      unless l.text.empty?
+        # wrap counts characters, not bytes.
+        chars = [] of Char
+        l.text.each_char { |ch| chars << ch }
+        Kilim::Wrap.wrap(c, l.text, w > 40 ? w : 40_f32, BOLD).each do |r|
+          rows << String.build { |b| (r.start...r.stop).each { |i| b << chars[i] } }
+        end
+      end
+      h = rows.empty? ? lh * 0.5_f32 : rows.size * lh
+      @rows << rows
+      @tops << y
+      @heights << h
+      y += h + lh * 0.55_f32
+    end
+    @total_h = y
+  end
+
+  pub def preferred(c : Canvas) : Size
+    Size.new(200_f32, 200_f32)
+  end
+
+  pub def draw(c : Canvas) : Nil
+    b = bounds
+    c.push_clip(b)
+    if @lines.empty?
+      m = c.measure(@message)
+      c.text(b.x + (b.w - m.w) / 2, b.y + b.h / 3, @message, c.palette.muted)
+      c.pop_clip
+      return
+    end
+    ensure_layout(c, b.w - 2 * PAD - 2)
+    if @hold_until < 0 && timed? && (@offset - follow_target).abs > b.h
+      # A jump (a seek, a new size): no easing across the whole song.
+      @offset = follow_target
+    end
+    @offset = clamp_offset(@offset)
+    lh = c.line_height(REGULAR)
+    synced = timed?
+    y0 = b.y + PAD - @offset
+    @lines.each_with_index do |l, i|
+      top = y0 + @tops[i]
+      next if top + @heights[i] < b.y || top > b.y + b.h
+      now = synced && i == @current
+      col = if !synced || now
+              c.palette.fg
+            elsif i == @hover && l.start >= 0
+              c.palette.accent
+            else
+              c.palette.muted
+            end
+      @rows[i].each_with_index do |row, k|
+        c.text(b.x + PAD, top + k * lh, row, col, now ? BOLD : REGULAR)
+      end
+    end
+    c.pop_clip
+  end
+
+  # The line under y, or -1.
+  def line_at(y : Float32) : Int32
+    return -1 if @layout_w < 0
+    rel = y - bounds.y - PAD + @offset
+    @tops.each_with_index do |t, i|
+      return i if rel >= t && rel < t + @heights[i]
+    end
+    -1
+  end
+
+  pub def handle(e : Event, ui : Context) : Bool
+    case e
+    when Wheel
+      return false if @lines.empty?
+      lh = @heights.empty? ? 20_f32 : (@total_h / @heights.size.to_f32)
+      before = @offset
+      @offset = clamp_offset(@offset - e.dy * lh * 1.5_f32)
+      @hold_until = @ms + HOLD if timed?
+      invalidate if @offset != before
+      @offset != before
+    when MouseMove
+      i = line_at(e.y)
+      i = -1 unless i >= 0 && @lines[i].start >= 0
+      if i != @hover
+        @hover = i
+        invalidate
+      end
+      false
+    when MouseDown
+      return false unless e.button.left?
+      i = line_at(e.y)
+      return false unless i >= 0 && @lines[i].start >= 0
+      @hold_until = -1
+      if f = @on_seek
+        f.call(@lines[i].start)
+      end
+      true
+    else
+      false
+    end
+  end
+
+  @lines = [] of TrnlPlay::Lyrics::Line
+  @message = ""
+  @current = -1
+  @ms = 0
+  @offset = 0_f32
+  @target = 0_f32
+  @hold_until = -1
+  @hover = -1
+  @layout_w = -1_f32
+  @rows = [] of Array(String)
+  @tops = [] of Float32
+  @heights = [] of Float32
+  @total_h = 0_f32
+end
