@@ -114,10 +114,13 @@ jobs:
 
       # --- the exe ---
       - name: Compile Windows resources
-        shell: cmd
+        shell: pwsh
         run: |
-          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat" >nul 2>&1 || call "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat" >nul 2>&1 || true
-          rc /nologo /fo assets\TrnLPlay.res assets\TrnLPlay.rc
+          $rc = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\rc.exe" -ErrorAction SilentlyContinue |
+            Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $rc) { throw "rc.exe not found under Windows Kits" }
+          & $rc.FullName /nologo /fo assets\TrnLPlay.res assets\TrnLPlay.rc
+          if ($LASTEXITCODE -ne 0) { throw "rc.exe failed with exit code $LASTEXITCODE" }
 
       - name: Release build
         shell: pwsh
@@ -274,8 +277,9 @@ jobs:
       # The window and the island drawn from a made-up library, no network.
       - name: Screenshots
         run: |
+          mkdir -p "$RUNNER_TEMP/shots"
           export TRNL_PLAY_DATA="$RUNNER_TEMP/shots/library.json" TRNL_PLAY_MUSIC="$RUNNER_TEMP/shots/music" TRNL_PLAY_SHOTS="$PWD/shots"
-          perl -e 'alarm shift; exec @ARGV' 240 "TrnL Play.app/Contents/MacOS/TrnLPlay" | tee shots.log
+          perl -e 'alarm shift; exec @ARGV' 240 "TrnL Play.app/Contents/MacOS/TrnLPlay" 2>&1 | tee shots.log
           grep -q "shots: done" shots.log
           for f in shots/*.bmp; do sips -s format png "$f" --out "${f%.bmp}.png" > /dev/null; rm "$f"; done
           ls -l shots
