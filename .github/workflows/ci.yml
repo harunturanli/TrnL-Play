@@ -327,7 +327,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           tag="$GITHUB_REF_NAME"
-          files="TrnLPlay.exe TrnLPlay.exe.sha256 TrnLPlay-mac.zip TrnLPlay-mac.zip.sha256 LICENSE THIRD-PARTY.txt"
+          files="TrnLPlay.exe TrnLPlay.exe.sha256 TrnLPlay-mac.zip TrnLPlay-mac.zip.sha256 TrnLPlay-mac.dmg TrnLPlay-mac.dmg.sha256 LICENSE THIRD-PARTY.txt"
           if gh release view "$tag" > /dev/null 2>&1; then
             gh release upload "$tag" $files --clobber
           elif [ -f "docs/releases/$tag.md" ]; then
