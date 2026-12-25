@@ -329,7 +329,7 @@ pub class IslandView < Widget
       c.fill_round_rect(track, 2_f32, TRACK)
       f = @length > 0 ? Math.min(1.0, Math.max(0.0, @position / @length)) : 0.0
       if f > 0
-        c.fill_round_rect(Rect.new(bx, by, Math.max(4.0, bw * f).to_f32, 4_f32), 2_f32, TEXT)
+        c.fill_round_rect(Rect.new(bx, by, Math.max(4.0, bw * f).to_f32, 4_f32), 2_f32, AMBER)
       end
       @hits << {Rect.new(bx, by - 8, bw, 20_f32), "seek"}
     end

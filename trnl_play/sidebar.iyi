@@ -25,16 +25,21 @@ pub class Brand < Widget
   end
 
   pub def preferred(c : Canvas) : Size
-    Size.new(160_f32, 36_f32)
+    Size.new(160_f32, 40_f32)
   end
 
   pub def draw(c : Canvas) : Nil
     b = bounds
-    s = 30_f32
+    s = 34_f32
     my = b.y + (b.h - s) / 2
-    TrnlPlay::Icons.draw(c, "mark", Rect.new(b.x, my, s, s), c.palette.accent)
-    f = Font.new(18_f32, true)
-    c.text(b.x + s + 8, b.y + (b.h - c.line_height(f)) / 2, @name, c.palette.fg, f)
+    badge = Rect.new(b.x, my, s, s)
+    bg = c.palette.dark ? Color.new(26_u8, 26_u8, 30_u8, 255_u8) : Color.new(24_u8, 24_u8, 27_u8, 255_u8)
+    c.fill_round_rect(badge, 9_f32, bg)
+    c.stroke_round_rect(badge, 9_f32, Color.new(c.palette.accent.r, c.palette.accent.g, c.palette.accent.b, 85_u8))
+    k = 22_f32
+    TrnlPlay::Icons.draw(c, "mark", Rect.new(b.x + (s - k) / 2, my + (s - k) / 2, k, k), c.palette.accent)
+    f = Font.new(17_f32, true)
+    c.text(b.x + s + 10, b.y + (b.h - c.line_height(f)) / 2, @name, c.palette.fg, f)
   end
 end
 
@@ -86,54 +91,70 @@ pub class ListeningCard < Widget
   end
 
   pub def preferred(c : Canvas) : Size
-    Size.new(180_f32, 148_f32)
+    Size.new(180_f32, 166_f32)
   end
 
   pub def draw(c : Canvas) : Nil
-    b = bounds
+    outer = bounds
     s = style
+    card_bg = c.palette.dark ? Color.new(26_u8, 26_u8, 30_u8, 255_u8) : Color.new(247_u8, 247_u8, 245_u8, 255_u8)
+    c.fill_round_rect(outer, 14_f32, card_bg)
+    c.stroke_round_rect(outer, 14_f32, c.palette.border)
+    pad_x = 11_f32
+    pad_y = 10_f32
+    b = Rect.new(outer.x + pad_x, outer.y + pad_y, Math.max(outer.w - 2 * pad_x, 40_f32), Math.max(outer.h - 2 * pad_y, 40_f32))
     good = c.palette.dark ? Color.new(34_u8, 197_u8, 94_u8) : Color.new(22_u8, 163_u8, 74_u8)
     muted = c.palette.muted
     y = b.y
     # The top line.
     x = b.x
     if @playing
+      halo = Color.new(good.r, good.g, good.b, 55_u8)
+      c.fill_round_rect(Rect.new(x - 2, y + 2, 11_f32, 11_f32), 5.5_f32, halo)
       c.fill_round_rect(Rect.new(x, y + 4, 7_f32, 7_f32), 3.5_f32, good)
-      x += 12
+      x += 13
     end
-    c.text(x, y, @playing ? @texts.listening : @texts.idle, @playing ? c.palette.fg : muted, Font.new(12_f32, true))
+    c.text(x, y, @playing ? @texts.listening : @texts.idle, @playing ? c.palette.fg : muted, Font.new(11.5_f32, true))
     ww = c.measure(@texts.week, CAPS).w
     c.text(b.x + b.w - ww, y + 1, @texts.week, muted, CAPS)
-    y += 20
-    # The minutes, and the map's key at their right: Low ▢▢▢▢▢ High.
+    y += 19
+    # The minutes, and the map's key at their right: Low ▢▢▢▢▢ High (amber gradient).
     n = minutes_7d(@log, @now).to_s
     c.text(b.x, y, n, c.palette.fg, BIG)
     nw = c.measure(n, BIG).w
     base = y + c.line_height(BIG) - c.line_height(SMALL) - 6
-    c.text(b.x + nw + 6, base, @texts.unit, muted, Font.new(13_f32))
-    colors = (0..4).map { |k| k == 0 ? s.background : k == 4 ? s.accent : TrnlPlay::Sidebar.mix(s.background, c.palette.fg, 0.1 + 0.12 * k) }
+    c.text(b.x + nw + 5, base, @texts.unit, muted, Font.new(12_f32))
+    colors = (0..4).map do |k|
+      if k == 0
+        s.background
+      elsif k == 4
+        s.accent
+      else
+        TrnlPlay::Sidebar.mix(s.background, s.accent, 0.25 + 0.2 * k)
+      end
+    end
     # Its words go when the minutes leave no room for them.
     sq = 7_f32
     squares = 5 * sq + 4 * 2_f32
     lo = c.measure(@texts.low, SMALL).w
     hw = c.measure(@texts.high, SMALL).w
-    room = b.x + b.w - (b.x + nw + 6 + c.measure(@texts.unit, Font.new(13_f32)).w + 8)
+    room = b.x + b.w - (b.x + nw + 5 + c.measure(@texts.unit, Font.new(12_f32)).w + 6)
     words = room >= squares + lo + hw + 10
     rx = b.x + b.w
     if words
       rx -= hw
       c.text(rx, base, @texts.high, muted, SMALL)
-      rx -= 5
+      rx -= 4
     end
     if room >= squares
       [4, 3, 2, 1, 0].each do |k|
         rx -= sq
-        c.fill_round_rect(Rect.new(rx, base + (c.line_height(SMALL) - sq) / 2, sq, sq), 1.5_f32, colors[k])
+        c.fill_round_rect(Rect.new(rx, base + (c.line_height(SMALL) - sq) / 2, sq, sq), 2.5_f32, colors[k])
         rx -= 2_f32
       end
       c.text(rx - 3 - lo, base, @texts.low, muted, SMALL) if words
     end
-    y += c.line_height(BIG) + 6
+    y += c.line_height(BIG) + 7
     # The map: days down (every other one named), hours across.
     m = heat(@log, @now)
     most = m.max_of { |r| r.max }
@@ -150,10 +171,10 @@ pub class ListeningCard < Widget
       end
       24.times do |h|
         rx = b.x + lw + h * (cell + gap)
-        c.fill_round_rect(Rect.new(rx, ry, cell, rh), 1.5_f32, colors[level(m[d][h], most)])
+        c.fill_round_rect(Rect.new(rx, ry, cell, rh), 2.2_f32, colors[level(m[d][h], most)])
       end
     end
-    y += 7 * (rh + gap) + 2
+    y += 7 * (rh + gap) + 3
     # The hours under it.
     {0, 6, 12, 18, 23}.each do |h|
       t = h.to_s.rjust(2, '0')
@@ -185,6 +206,10 @@ pub class StatusRow < Widget
     b = bounds
     good = c.palette.dark ? Color.new(34_u8, 197_u8, 94_u8) : Color.new(22_u8, 163_u8, 74_u8)
     d = 8_f32
+    if @on
+      halo = Color.new(good.r, good.g, good.b, 50_u8)
+      c.fill_round_rect(Rect.new(b.x + 1, b.y + (b.h - 14) / 2, 14_f32, 14_f32), 7_f32, halo)
+    end
     c.fill_round_rect(Rect.new(b.x + 4, b.y + (b.h - d) / 2, d, d), d / 2, @on ? good : c.palette.border)
     f = Font.new(13_f32)
     c.text(b.x + 20, b.y + (b.h - c.line_height(f)) / 2, fit(c, @text, b.w - 20, f), @on ? c.palette.fg : c.palette.muted, f)

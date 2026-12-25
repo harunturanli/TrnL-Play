@@ -564,14 +564,17 @@ pub class TrackList < ListView
       return
     end
     hot = hover_row == i
-    if selected == i
-      c.fill_round_rect(rr, 8_f32, c.palette.row_selected)
-      c.stroke_round_rect(rr, 8_f32, c.palette.focus_ring) if focused
-    elsif hot
-      c.fill_round_rect(rr, 8_f32, c.palette.row_hover)
-    end
     mark = @marks[i]? || {false, false, ""}
     playing = mark[0]
+    if selected == i
+      c.fill_round_rect(rr, 10_f32, c.palette.row_selected)
+      c.stroke_round_rect(rr, 10_f32, c.palette.focus_ring) if focused
+    elsif hot
+      c.fill_round_rect(rr, 10_f32, c.palette.row_hover)
+    end
+    if playing
+      c.fill_round_rect(Rect.new(rr.x + 2, rr.y + 10, 3_f32, Math.max(rr.h - 20, 8_f32)), 1.5_f32, c.palette.accent)
+    end
     x = rr.x + 10
     mid = rr.y + (rr.h - c.line_height) / 2
     k = 14_f32
@@ -585,7 +588,7 @@ pub class TrackList < ListView
     x += col.w + 8
     side = rr.h - 14
     t = Rect.new(x, rr.y + 7, side, side)
-    draw_cover(c, t, tile[0], tile[1], @art, 6_f32)
+    draw_cover(c, t, tile[0], tile[1], @art, 8_f32)
     # The right: ♥ 3:12, the length right-aligned.
     right = rr.x + rr.w - 14
     unless mark[2].empty?

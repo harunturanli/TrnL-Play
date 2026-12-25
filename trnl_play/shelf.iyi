@@ -237,27 +237,30 @@ pub class ShelfView < Widget
 
   def arrow(c : Canvas, r : Rect, dir : String, on : Bool) : Nil
     c.fill_round_rect(r, r.w / 2, c.palette.button_bg)
-    col = on ? c.palette.fg : c.palette.border
+    c.stroke_round_rect(r, r.w / 2, c.palette.border)
+    col = on ? c.palette.fg : c.palette.muted
     k = 12_f32
     TrnlPlay::Icons.draw(c, dir == "left" ? "prev-arrow" : "next-arrow", Rect.new(r.x + (r.w - k) / 2, r.y + (r.h - k) / 2, k, k), col)
   end
 
   def draw_card(c : Canvas, cd : ShelfCard, r : Rect, hot : Bool, sel : Bool) : Nil
-    if sel
+    if sel || hot
       bg = Rect.new(r.x - 8, r.y - 8, r.w + 16, r.h + 8)
-      c.fill_round_rect(bg, 12_f32, c.palette.row_selected)
-      c.stroke_round_rect(bg, 12_f32, c.palette.focus_ring) if focused
+      c.fill_round_rect(bg, 16_f32, sel ? c.palette.row_selected : c.palette.row_hover)
+      border_col = sel && focused ? c.palette.focus_ring : (sel ? Color.new(c.palette.accent.r, c.palette.accent.g, c.palette.accent.b, 95_u8) : c.palette.border)
+      c.stroke_round_rect(bg, 16_f32, border_col)
     end
     lift = hot ? 3_f32 : 0_f32
     cover = Rect.new(r.x, r.y - lift, CARD, CARD)
-    rad = cd.round ? CARD / 2 : 10_f32
+    rad = cd.round ? CARD / 2 : 14_f32
     if hot
-      c.shadow(cover, rad, 0_f32, 8_f32, 18_f32, 0_f32, Color.new(0_u8, 0_u8, 0_u8, c.palette.dark ? 150_u8 : 60_u8))
+      c.shadow(cover, rad, 0_f32, 8_f32, 20_f32, 0_f32, Color.new(0_u8, 0_u8, 0_u8, c.palette.dark ? 155_u8 : 55_u8))
     end
     draw_cover(c, cover, cd.letter, cd.thumb, @art, rad)
+    c.stroke_round_rect(cover, rad, Color.new(255_u8, 255_u8, 255_u8, c.palette.dark ? 22_u8 : 14_u8)) unless cd.round
     if hot || cd.playing
       p = play_rect(cover, cd.round)
-      c.shadow(p, PLAY / 2, 0_f32, 3_f32, 8_f32, 0_f32, Color.new(0_u8, 0_u8, 0_u8, 90_u8))
+      c.shadow(p, PLAY / 2, 0_f32, 4_f32, 10_f32, 0_f32, Color.new(0_u8, 0_u8, 0_u8, 105_u8))
       c.fill_round_rect(p, PLAY / 2, c.palette.accent)
       k = 16_f32
       TrnlPlay::Icons.draw(c, cd.playing && !hot ? "radio" : "play", Rect.new(p.x + (p.w - k) / 2 + 1, p.y + (p.h - k) / 2, k, k), c.palette.on_accent)

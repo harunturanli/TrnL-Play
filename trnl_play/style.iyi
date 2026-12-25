@@ -16,73 +16,79 @@ def rgb(v : Int32, a : Int32 = 255) : Color
 end
 
 pub GECE_DARK = Palette.new(true,
-  bg: rgb(0x0d0d0e),
-  fg: rgb(0xececed),
-  muted: rgb(0x9a9a9e),
-  border: rgb(0x2a2a2d),
-  accent: rgb(0xf5a623),
+  bg: rgb(0x0b0b0d),
+  fg: rgb(0xf2f2f3),
+  muted: rgb(0x9a9aa2),
+  border: rgb(0x252529),
+  accent: rgb(0xf59e0b),
   on_accent: rgb(0x1a1204),
-  button_bg: rgb(0x222224),
-  button_hover: rgb(0x29292c),
-  button_pressed: rgb(0x323235),
-  focus_ring: rgb(0xf5a623),
+  button_bg: rgb(0x1e1e22),
+  button_hover: rgb(0x27272c),
+  button_pressed: rgb(0x303036),
+  focus_ring: rgb(0xf59e0b),
   scrollbar: rgb(0xffffff, 48),
-  popup_bg: rgb(0x1c1c1e),
-  row_selected: rgb(0x2a2a2d),
-  selection: rgb(0xf5a623, 80),
-  scrim: rgb(0x000000, 160),
-  row_hover: rgb(0x1d1d1f),
-  radius: 8_f32)
+  popup_bg: rgb(0x18181b),
+  row_selected: rgb(0x26262b),
+  selection: rgb(0xf59e0b, 80),
+  scrim: rgb(0x000000, 170),
+  row_hover: rgb(0x1a1a1e),
+  radius: 10_f32)
 
 pub GECE_LIGHT = Palette.new(false,
-  bg: rgb(0xefefee),
-  fg: rgb(0x19191b),
-  muted: rgb(0x68686d),
-  border: rgb(0xe0e0de),
-  accent: rgb(0xb76e00),
+  bg: rgb(0xf2f2ef),
+  fg: rgb(0x18181b),
+  muted: rgb(0x66666e),
+  border: rgb(0xe2e2de),
+  accent: rgb(0xd97706),
   on_accent: rgb(0xffffff),
-  button_bg: rgb(0xebebea),
-  button_hover: rgb(0xe2e2e1),
-  button_pressed: rgb(0xd8d8d7),
-  focus_ring: rgb(0xb76e00),
+  button_bg: rgb(0xe9e9e6),
+  button_hover: rgb(0xdfdfdc),
+  button_pressed: rgb(0xd4d4d0),
+  focus_ring: rgb(0xd97706),
   scrollbar: rgb(0x000000, 48),
   popup_bg: rgb(0xffffff),
-  row_selected: rgb(0xe9e9e7),
-  selection: rgb(0xf5a623, 90),
+  row_selected: rgb(0xe7e7e4),
+  selection: rgb(0xf59e0b, 90),
   scrim: rgb(0x000000, 90),
-  row_hover: rgb(0xf4f4f3),
-  radius: 8_f32)
+  row_hover: rgb(0xf4f4f1),
+  radius: 10_f32)
 
 # The surfaces' colours, for widgets that paint what the sheet cannot (the
 # main panel's tint): the same values as the sheet's `surface`.
 pub def surface(dark : Bool) : Color
-  dark ? rgb(0x151516) : rgb(0xffffff)
+  dark ? rgb(0x131316) : rgb(0xffffff)
 end
 
 pub STYLE = <<-STYLE
   surface = #ffffff
-  surface-2 = #f6f6f5
-  track = #dcdcda
+  surface-2 = #f7f7f5
+  track = #ddddda
   danger = #c2410c
-  heat-0 = #eeeeec
+  heat-0 = #eaeae6
+  seek-start = #b45309
+  seek-end = #f59e0b
 
   @dark
-    surface = #151516
-    surface-2 = #1c1c1e
-    track = #343437
+    surface = #131316
+    surface-2 = #1a1a1e
+    track = #2e2e34
     danger = #f0846a
-    heat-0 = #212123
+    heat-0 = #222227
+    seek-start = #d97706
+    seek-end = #fbbf24
 
-  // The three panels and the player bar: rounded surfaces on the base.
+  // The three panels and the player bar: rounded surfaces with hairline borders.
   column.panel
     background surface
-    radius 16
+    border 1 border
+    radius 18
   column.card
     background surface-2
-    radius 12
+    border 1 border
+    radius 14
   @light
     column.panel
-      shadow 0 1 3 #0000000d
+      shadow 0 2 8 #0000000b
 
   label.error
     color danger
@@ -93,12 +99,13 @@ pub STYLE = <<-STYLE
   // Buttons: plain, the main action, flat (toolbars), a sidebar entry, an
   // icon alone and the round play button.
   btn
-    radius 8
-    height 32
-    padding 0 11
+    radius 10
+    height 34
+    padding 0 12
     background button-bg
+    border 1 border
     color fg
-    transition background 120ms, color 120ms
+    transition background 120ms, color 120ms, border-color 120ms
     :hover
       background button-hover
     :active
@@ -106,6 +113,7 @@ pub STYLE = <<-STYLE
   // The main action is ink on the surface, not the accent.
   btn.primary
     radius pill
+    border-color transparent
     background fg
     color bg
     :hover
@@ -114,6 +122,7 @@ pub STYLE = <<-STYLE
       background fg darker 14%
   btn.flat, btn.icon
     background transparent
+    border-color transparent
     color muted
     :hover
       background button-hover
@@ -123,9 +132,10 @@ pub STYLE = <<-STYLE
     padding 0 8
   btn.nav
     background transparent
+    border-color transparent
     color muted
-    height 34
-    radius 10
+    height 36
+    radius 11
     padding 0 12
     :hover
       background button-hover
@@ -134,9 +144,11 @@ pub STYLE = <<-STYLE
     color accent
   btn.nav.active
     background button-hover
+    border-color border
     color fg
   btn.play
     radius pill
+    border-color transparent
     background fg
     color bg
     :hover
@@ -144,10 +156,11 @@ pub STYLE = <<-STYLE
   btn.off
     color muted
     background transparent
+    border-color transparent
 
-  // The seek and volume bars: the played part, the rest, the thumb.
+  // The seek and volume bars: gradient played part, muted track, bright thumb.
   seek-bar
-    background accent
+    background linear-gradient(90deg, seek-start, seek-end)
     border-color track
     color fg
 
@@ -157,13 +170,13 @@ pub STYLE = <<-STYLE
     color muted
 
   dropdown, textbox
-    radius 10
+    radius 12
   dropdown-list
-    radius 10
+    radius 12
   textbox
     background surface-2
-    border-color transparent
-    height 36
+    border 1 border
+    height 38
     :focus
       border 1 accent
   scroll
