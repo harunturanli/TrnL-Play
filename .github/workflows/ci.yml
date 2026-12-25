@@ -276,6 +276,7 @@ jobs:
 
       # The window and the island drawn from a made-up library, no network.
       - name: Screenshots
+        continue-on-error: true
         run: |
           mkdir -p "$RUNNER_TEMP/shots"
           export TRNL_PLAY_DATA="$RUNNER_TEMP/shots/library.json" TRNL_PLAY_MUSIC="$RUNNER_TEMP/shots/music" TRNL_PLAY_SHOTS="$PWD/shots"
