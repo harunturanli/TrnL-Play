@@ -56,7 +56,7 @@ Tüm kurulum paketleri [GitHub Releases](https://github.com/harunturanli/TrnL-Pl
 
 ## 🇹🇷 Türkçe
 
-**TrnL Play**, YouTube Music'ten doğrudan müzik arayıp dinleyebileceğiniz, içinde tarayıcı barındırmayan, hızlı ve şık bir masaüstü müzik oynatıcıdır (**macOS** & **Windows**). Ayrıca Android tabletler için Flutter tabanlı bir yardımcı APK sürümü de bulunur.
+**TrnL Play**, doğrudan müzik arayıp dinleyebileceğiniz, içinde tarayıcı barındırmayan, hızlı ve şık bir masaüstü müzik oynatıcıdır (**macOS** & **Windows**). Ayrıca Android tabletler için Flutter tabanlı bir yardımcı APK sürümü de bulunur.
 
 - **Google girişi yok, hesap yok:** Beğendikleriniz, çalma listeleriniz ve dinleme geçmişiniz yalnızca kendi cihazınızda saklanır.
 - **Ultra hafif:** Windows'ta ~5.4 MB, macOS'ta ~3.8 MB.
@@ -118,7 +118,7 @@ TrnL Play, [Apache License 2.0](LICENSE) altında dağıtılır. Üçüncü part
 
 ## 🇬🇧 English
 
-**TrnL Play** is a fast, sleek desktop music player (**macOS** & **Windows**) that searches and plays directly from YouTube Music with no embedded browser. A Flutter-based companion APK is also available for Android tablets.
+**TrnL Play** is a fast, sleek desktop music player (**macOS** & **Windows**) that searches and plays directly with no embedded browser. A Flutter-based companion APK is also available for Android tablets.
 
 - **No Google sign-in, no account:** Your likes, playlists, and listening history stay strictly on your device.
 - **Ultra lightweight:** ~5.4 MB on Windows, ~3.8 MB on macOS.
