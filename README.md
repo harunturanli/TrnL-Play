@@ -4,8 +4,8 @@
 
 # TrnL Play
 
-**Modern, hafif ve hesap gerektirmeyen YouTube Music deneyimi.**<br>
-**Modern, lightweight, no-account YouTube Music experience.**
+**Modern, hafif ve hesap gerektirmeyen müzik deneyimi.**<br>
+**Modern, lightweight, no-account Music experience.**
 
 [![Release](https://img.shields.io/github/v/release/harunturanli/TrnL-Play?color=f59e0b&label=release&style=flat-square)](https://github.com/harunturanli/TrnL-Play/releases/latest)
 [![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Android%20Tablet-18181b?style=flat-square)](#downloads)
