@@ -8,6 +8,7 @@
 **Modern, lightweight, no-account Music experience.**
 
 [![Release](https://img.shields.io/github/v/release/harunturanli/TrnL-Play?color=f59e0b&label=release&style=flat-square&v=1)](https://github.com/harunturanli/TrnL-Play/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/harunturanli/TrnL-Play/total?color=f59e0b&label=downloads&style=flat-square)](https://github.com/harunturanli/TrnL-Play/releases)
 [![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Android%20Tablet-18181b?style=flat-square)](#downloads)
 [![License](https://img.shields.io/badge/license-Apache--2.0-f59e0b?style=flat-square)](LICENSE)
 
